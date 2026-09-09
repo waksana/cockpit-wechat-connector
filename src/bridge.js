@@ -98,7 +98,12 @@ export class Bridge {
     for (const entry of job.media ?? []) {
       if (this.draining) return false;
       if (!job.retainedMedia?.[entry.index]) {
-        const attachment = await saveInboundMedia(this.config, this.weixin, this.cockpit, job, entry, signal);
+        let attachment;
+        try { attachment = await saveInboundMedia(this.config, this.weixin, this.cockpit, job, entry, signal); }
+        catch (error) {
+          if (!retryableRead(errorCode(error))) this.block(job, errorCode(error));
+          throw error;
+        }
         job.retainedMedia ??= {};
         job.retainedMedia[entry.index] = attachment;
       }
@@ -355,7 +360,8 @@ export class Bridge {
           catch (error) {
             if (this.draining) throw error;
             if (!retryableRead(errorCode(error))) {
-              const job = this.store.jobs().find(item => !terminal.has(item.status));
+              const jobs = this.store.jobs();
+              const job = jobs.find(item => item.status === 'blocked') ?? jobs.find(item => !terminal.has(item.status));
               if (job && job.status !== 'blocked') this.block(job, errorCode(error));
               throw error;
             }

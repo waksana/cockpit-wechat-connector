@@ -12,6 +12,7 @@ import { normalizeBatch } from '../src/weixin.js';
 import { replyParts } from '../src/reply.js';
 import { incomingQuoteItems } from '../src/quote.js';
 import { cleanMediaScratch, inboundMediaUrl, mediaKey, MEDIA_MAX_BYTES, publishedMediaPath } from '../src/media.js';
+import { dimensions } from '../src/image.js';
 
 const key = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
 const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d6d703432000000086d646174', 'hex');
@@ -61,6 +62,33 @@ for (const representation of ['plain', 'cipher']) {
     assert.equal(f.store.jobs()[0].retainedMedia[0].size, mp4.length);
   });
 }
+
+test('phone JPEG trailing metadata is retained while a missing EOI is rejected', async t => {
+  const jpeg = Buffer.from('ffd8ffc00008080001000201ffd9', 'hex');
+  const original = Buffer.concat([jpeg, Buffer.alloc(24, 0x42)]);
+  assert.deepEqual(dimensions(original, false), { width: 2, height: 1 });
+  assert.throws(() => dimensions(jpeg.subarray(0, -2), false), { code: 'INVALID_JPEG' });
+  const f = await mediaFixture(t, { batch: [incoming({ item_list: [item(2, original)] })],
+    download: () => new Response(encrypt(original)) });
+  await f.bridge.receive(); await f.bridge.step();
+  assert.deepEqual(f.requests.find(row => row.url.startsWith('/upload?')).bytes, original);
+});
+
+test('a failed queued media input never changes an earlier accepted input', async t => {
+  const f = await mediaFixture(t, { batch: [
+    incoming({ message_id: 81, item_list: [item(5, mp4)] }),
+    incoming({ message_id: 82, item_list: [item(2, Buffer.from('broken'))] }),
+  ], download: url => new Response(encrypt(url.searchParams.get('encrypted_query_param') === 'fixture-5' ? mp4 : Buffer.from('broken'))) });
+  await f.bridge.receive();
+  await f.bridge.step();
+  const previous = f.store.jobs()[0];
+  previous.status = 'accepted'; f.store.save(previous);
+  await assert.rejects(f.bridge.step(), { code: 'INBOUND_IMAGE_UNSUPPORTED' });
+  assert.deepEqual(f.store.job(previous.id), previous);
+  assert.equal(f.store.jobs()[1].status, 'blocked');
+  assert.equal(f.store.jobs()[1].reason, 'INBOUND_IMAGE_UNSUPPORTED');
+  assert.equal(f.prompts.length, 1);
+});
 
 test('video size mismatch cannot enqueue until explicitly resolved before any prompt', async t => {
   let truncated = true;

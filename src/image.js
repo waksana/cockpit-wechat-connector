@@ -54,8 +54,9 @@ export function dimensions(bytes, png) {
       && bytes.toString('ascii', 12, 16) === 'IHDR', 'INVALID_PNG');
     return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
   }
-  requireThat(bytes.length >= 4 && bytes.readUInt16BE(0) === 0xffd8
-    && bytes.readUInt16BE(bytes.length - 2) === 0xffd9, 'INVALID_JPEG');
+  const end = bytes.lastIndexOf(Buffer.from([0xff, 0xd9]));
+  // Weixin may append metadata after JPEG EOI. Preserve those original bytes.
+  requireThat(bytes.length >= 4 && bytes.readUInt16BE(0) === 0xffd8 && end >= 2, 'INVALID_JPEG');
   let offset = 2;
   while (offset + 4 <= bytes.length) {
     requireThat(bytes[offset++] === 0xff, 'INVALID_JPEG');
@@ -66,7 +67,7 @@ export function dimensions(bytes, png) {
     const length = bytes.readUInt16BE(offset);
     requireThat(length >= 2 && offset + length <= bytes.length, 'INVALID_JPEG');
     if ([0xc0, 0xc1, 0xc2].includes(marker)) {
-      requireThat(length >= 8, 'INVALID_JPEG');
+      requireThat(length >= 8 && end >= offset + length, 'INVALID_JPEG');
       return { height: bytes.readUInt16BE(offset + 3), width: bytes.readUInt16BE(offset + 5) };
     }
     offset += length;
