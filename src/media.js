@@ -111,7 +111,7 @@ function meter(max, state) {
   } });
 }
 
-async function saveResponse(result, linked, file, { key, max, cipherSize, plainSize, md5, sha256 } = {}) {
+async function saveResponse(result, linked, file, { key, max, videoSize, plainSize, md5, sha256 } = {}) {
   if (result.status !== 200) {
     await result.body?.cancel();
     throw new BridgeError(`MEDIA_DOWNLOAD_HTTP_${result.status}`);
@@ -136,7 +136,9 @@ async function saveResponse(result, linked, file, { key, max, cipherSize, plainS
   requireThat(!key || (raw.size > 0 && raw.size % 16 === 0), 'MEDIA_CORRUPT');
   const hashes = { md5: plain.md5.digest('hex'), sha256: plain.sha256.digest('hex') };
   requireThat((contentLength === null || Number(contentLength) === raw.size)
-    && (cipherSize === undefined || cipherSize === raw.size)
+    // Phone-originated video_size is plaintext length; bot envelopes also use
+    // ciphertext length. Require an exact match to one measured representation.
+    && (videoSize === undefined || videoSize === raw.size || videoSize === plain.size)
     && (plainSize === undefined || plainSize === plain.size), 'MEDIA_SIZE_MISMATCH');
   requireThat((md5 === undefined || md5.toLowerCase() === hashes.md5)
     && (sha256 === undefined || sha256.toLowerCase() === hashes.sha256), 'MEDIA_HASH_MISMATCH');
@@ -202,13 +204,13 @@ export async function saveInboundMedia(config, client, cockpit, job, entry, sign
   const md5 = item.type === 4 ? body.md5 : item.type === 5 ? body.video_md5 : undefined;
   requireThat(md5 === undefined || (typeof md5 === 'string' && /^[a-f0-9]{32}$/iu.test(md5)), 'MEDIA_HASH_INVALID');
   const plainSize = item.type === 4 ? optionalSize(body.len) : undefined;
-  const cipherSize = item.type === 5 ? optionalSize(body.video_size) : undefined;
+  const videoSize = item.type === 5 ? optionalSize(body.video_size) : undefined;
   const max = item.type === 2 ? IMAGE_MAX_BYTES : MEDIA_MAX_BYTES;
-  requireThat((plainSize ?? 0) <= max && (cipherSize ?? 0) <= padded(max), 'MEDIA_TOO_LARGE');
+  requireThat((plainSize ?? 0) <= max && (videoSize ?? 0) <= padded(max), 'MEDIA_TOO_LARGE');
   const local = scratch(config);
   try {
     const { result, signal: linked } = await response(client.fetchImpl, url, { method: 'GET' }, config, signal);
-    const saved = await saveResponse(result, linked, local.file, { key, max, plainSize, cipherSize, md5 });
+    const saved = await saveResponse(result, linked, local.file, { key, max, plainSize, videoSize, md5 });
     const detected = await sniffMedia(local.file, saved.size);
     requireThat(item.type !== 2 || detected.nativeKind === 'image', 'INBOUND_IMAGE_UNSUPPORTED');
     requireThat(item.type !== 5 || detected.nativeKind === 'video', 'INBOUND_VIDEO_UNSUPPORTED');

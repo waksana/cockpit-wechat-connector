@@ -559,9 +559,11 @@ Cockpit 原生 Stop 会清等待队列，不能当作 connector 的停止方式�
 hex32/base64 两种形式；image_item.aeskey 的 hex16 优先。协议允许的无密钥 IMAGE
 按明文下载，FILE/VIDEO 缺密钥报错。
 
-图片最多 4 MiB，视频/文件最多 25 MiB。校验可用的原件长度、视频密文长度、MD5、
+图片最多 4 MiB，视频/文件最多 25 MiB。校验可用的原件长度、视频长度、MD5、
 后端 SHA-256 与字节签名；PNG 还验证块完整性/CRC。坏密钥、坏数据、超限或未支持的视频/
 图片编码明确失败，不悄悄只提交说明文字。普通文件不因无法预览而拒绝传输。
+手机入站 `video_size` 可为明文长度，机器人信封也使用密文长度；必须精确匹配实际测得的
+其中一种长度，HTTP Content-Length、解密 padding 和可用 MD5 仍独立校验，不忽略尺寸错误。
 只缓冲最多 4 MiB 的 JPEG/PNG 校验数据，视频和普通文件下载、解密、上传均使用流。
 私有 `media-work` 中的原件/密文在完成或失败后清除；崩溃遗留由下一次持锁 run 清理。
 
@@ -610,6 +612,11 @@ HTTPS 链接作为整体分片，不从中间截断；单个链接超过可用�
 原始 Cockpit 回复仍用于证据关联，上传前和媒体发送前再次核对。上传/发送结果未知时停止后续段，
 不能以发下载链接或重传图片掩盖不确定状态；上传阶段失败不能通过 `resolve sent` 假装已送达。
 只读下载临时失败可退避重试，已发生的 upload/send mutation 不自动重试。
+
+修复入站 `MEDIA_SIZE_MISMATCH` 原因后，确认 runner 已退出，可用
+`resolve JOB_ID retry-media --confirm --config profiles/assistant/config.json` 恢复同一收件。
+仅允许尚未形成 prompt、submission、user message、outbox 或打断交接的媒体收件；
+保留原队列位置和已纳管文件，不创建新消息，不放行 accepted/unknown，也不自动恢复错误。
 
 ### 已发布 PNG 的原生图片发送
 

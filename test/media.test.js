@@ -52,6 +52,44 @@ async function mediaFixture(t, options = {}) {
   return { ...f, downloads };
 }
 
+for (const representation of ['plain', 'cipher']) {
+  test(`inbound video_size accepts exact ${representation} length`, async t => {
+    const videoSize = representation === 'plain' ? mp4.length : encrypt(mp4).length;
+    const f = await mediaFixture(t, { batch: [incoming({ item_list: [item(5, mp4, { video_size: videoSize })] })] });
+    await f.bridge.receive(); await f.bridge.step();
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.store.jobs()[0].retainedMedia[0].size, mp4.length);
+  });
+}
+
+test('video size mismatch cannot enqueue until explicitly resolved before any prompt', async t => {
+  let truncated = true;
+  const f = await mediaFixture(t, {
+    batch: [incoming({ item_list: [item(5, mp4, { video_size: mp4.length })] })],
+    download: () => new Response(encrypt(truncated ? mp4.subarray(0, -17) : mp4)),
+  });
+  await f.bridge.receive();
+  await assert.rejects(f.bridge.step(), { code: 'MEDIA_SIZE_MISMATCH' });
+  const job = f.store.jobs()[0];
+  assert.equal(f.prompts.length, 0);
+  job.status = 'blocked'; job.reason = 'MEDIA_SIZE_MISMATCH'; f.store.save(job);
+  for (const extra of [
+    { prompt: 'already prepared' }, { submissionId: 'submitted' }, { userMessageId: 'accepted' },
+    { outbox: [] }, { followupEpoch: 'epoch' }, { reason: 'PROMPT_OUTCOME_UNKNOWN' },
+  ]) {
+    f.store.save({ ...job, ...extra });
+    assert.throws(() => resolveJob(f.store, job.id, 'retry-media'), { code: 'MEDIA_RETRY_NOT_APPLICABLE' });
+  }
+  f.store.save(job);
+  resolveJob(f.store, job.id, 'retry-media');
+  truncated = false;
+  await f.bridge.step();
+  await f.bridge.step();
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.store.job(job.id).status, 'done');
+  assert.throws(() => resolveJob(f.store, job.id, 'retry-media'), { code: 'BLOCKED_JOB_REQUIRED' });
+});
+
 test('inbound mixed image/video/file stores original bytes before native enqueue; restart never replays', async t => {
   const f = await mediaFixture(t, { repeatBatch: true, batch: [incoming({ item_list: [
     { type: 1, text_item: { text: 'First line' } }, item(2, testPng), item(5, mp4),

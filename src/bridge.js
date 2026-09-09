@@ -381,6 +381,16 @@ export function resolveJob(store, id, action) {
   const job = store.job(id);
   requireThat(job?.status === 'blocked', 'BLOCKED_JOB_REQUIRED');
   const round = store.get('nativeFollowup');
+  if (action === 'retry-media') {
+    requireThat(job.reason === 'MEDIA_SIZE_MISMATCH' && job.media?.length
+      && !job.prompt && !job.submissionId && !job.userMessageId && !job.outbox
+      && !job.followupEpoch && !round, 'MEDIA_RETRY_NOT_APPLICABLE');
+    job.status = 'queued';
+    job.resolution = action;
+    delete job.reason;
+    store.save(job);
+    return;
+  }
   if (action === 'enqueue') {
     requireThat(round?.leaderId === id && round.phase === 'blocked' && !job.prompt,
       'INTERRUPT_RESOLUTION_NOT_APPLICABLE');
