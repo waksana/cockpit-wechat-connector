@@ -5,10 +5,11 @@ import { BridgeError, errorCode, requireThat, retryableRead, sessionLink, sleep 
 import { normalizeBatch } from './weixin.js';
 import { replyParts } from './reply.js';
 import { cleanMediaScratch, preparePublishedMedia, saveInboundMedia, uploadPreparedMedia } from './media.js';
-import { inputPrompt, recordDelivery, retainedQuoteAttachments } from './quote.js';
+import { inputParts, inputPrompt, recordDelivery, retainedQuoteAttachments } from './quote.js';
 
 const terminal = new Set(['done', 'abandoned', 'rejected']);
 const mediaPart = part => part.kind === 'image' || part.kind === 'media';
+const attachmentMetadata = ({ kind, name, url, size, mime }) => ({ kind, name, url, size, mime });
 const replyCandidate = (message, version = 3) => JSON.stringify([message.id, message.content,
   ...(version === 3 && (message.attachment || message.attachments || message.parts)
     ? [message.attachment ?? null, message.attachments ?? null, message.parts ?? null] : [])]);
@@ -63,6 +64,7 @@ export class Bridge {
   async observeStatus() {}
   async observeEvents() {}
   wakeWork() {}
+  prepareIngress() {}
   async waitForWork(signal) { await sleep(this.config.limits.statusIntervalMs, signal); }
   outbox(job, content, purpose, message) {
     job.outbox = createOutbox(content, this.config, message?.attachment, message);
@@ -71,12 +73,14 @@ export class Bridge {
   }
   async receive(signal, timeoutMs = 35000) {
     let result = this.store.get('pendingBatch');
+    const freshPoll = !result;
     if (!result) {
       result = await this.weixin.poll(this.store.get('cursor') ?? '', signal, timeoutMs);
       // Keep a validated response privately until normalization and inbox commit succeed.
       this.store.set('pendingBatch', result);
     }
     const jobs = normalizeBatch(result.msgs, this.config);
+    this.prepareIngress(jobs, freshPoll);
     const inserted = this.store.ingest(jobs, result.get_updates_buf, this.config.limits.maxQueued, true);
     if (inserted) { this.log(`INBOX_RECEIVED ${inserted}`); this.wakeWork(); }
     return result.longpolling_timeout_ms ?? timeoutMs;
@@ -89,6 +93,7 @@ export class Bridge {
   }
   async prepareInput(job, signal) {
     if (this.draining) return false;
+    requireThat((job.media?.length ?? 0) <= 20, 'INBOUND_MEDIA_COUNT_EXCEEDED');
     if (job.media?.length) job.mediaFingerprint ??= createHash('sha256').update(JSON.stringify(job.media)).digest('hex');
     for (const entry of job.media ?? []) {
       if (this.draining) return false;
@@ -105,11 +110,16 @@ export class Bridge {
     }
     job.attachments = [...Object.values(job.retainedMedia ?? {}), ...retainedQuoteAttachments(job, this.store, this.config)]
       .filter((attachment, index, all) => all.findIndex(item => item.url === attachment.url) === index)
-      .map(({ kind, name, url, size, mime }) => ({ kind, name, url, size, mime }));
+      .map(attachmentMetadata);
     job.prompt = inputPrompt(job, this.store, this.config);
-    // The native fold removes appended file markers and trims the remaining visible body.
-    // Keep the submitted text unchanged (including the user's trailing whitespace).
-    job.promptVisible = job.attachments.length ? job.prompt.trim() : job.prompt;
+    if (job.attachments.length) {
+      job.promptParts = inputParts(job, this.store, this.config).map(part => part.type === 'text' ? part : {
+        type: 'file', attachment: attachmentMetadata(part.attachment),
+      });
+      requireThat(job.promptParts.length <= 100
+        && job.promptParts.filter(part => part.type === 'file').length <= 20, 'INBOUND_MEDIA_COUNT_EXCEEDED');
+      job.promptVisible = job.promptParts.filter(part => part.type === 'text').map(part => part.text).join('').trim();
+    } else job.promptVisible = job.prompt;
     this.store.save(job);
     return !this.draining;
   }
@@ -143,7 +153,7 @@ export class Bridge {
       if (this.draining) return;
       job.status = 'prompting'; job.startedAt = Date.now();
       this.store.save(job);
-      try { await this.cockpit.prompt(job.prompt, signal, job.attachments); }
+      try { await this.cockpit.prompt(job.prompt, signal, job.attachments, job.promptParts); }
       catch (error) {
         job.lastError = errorCode(error);
         this.block(job, 'PROMPT_OUTCOME_UNKNOWN');
@@ -370,6 +380,36 @@ export class Bridge {
 export function resolveJob(store, id, action) {
   const job = store.job(id);
   requireThat(job?.status === 'blocked', 'BLOCKED_JOB_REQUIRED');
+  const round = store.get('nativeFollowup');
+  if (action === 'enqueue') {
+    requireThat(round?.leaderId === id && round.phase === 'blocked' && !job.prompt,
+      'INTERRUPT_RESOLUTION_NOT_APPLICABLE');
+    // Operator must first confirm the previous native operation has settled.
+    store.transaction(() => {
+      for (const pending of store.jobs()) {
+        if (pending.followupEpoch !== round.epoch || !['queued', 'blocked'].includes(pending.status)) continue;
+        delete pending.followupEpoch; delete pending.reason;
+        pending.status = 'queued'; pending.resolution = 'enqueue'; store.save(pending);
+      }
+      store.set('nativeFollowup', null);
+    });
+    return;
+  }
+  const batch = job.submissionId
+    ? store.jobs().filter(item => item.submissionId === job.submissionId && item.status === 'blocked') : [job];
+  store.transaction(() => {
+    for (const item of batch) resolveOne(store, item, action);
+    if (round?.leaderId === id && action === 'abandon') {
+      for (const pending of store.jobs()) {
+        if (pending.followupEpoch !== round.epoch || pending.status !== 'queued') continue;
+        delete pending.followupEpoch; store.save(pending);
+      }
+      store.set('nativeFollowup', null);
+    }
+  });
+}
+
+function resolveOne(store, job, action) {
   if (action === 'abandon') {
     job.status = 'abandoned';
   } else if (action === 'observe') {

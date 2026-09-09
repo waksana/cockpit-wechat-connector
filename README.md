@@ -50,8 +50,10 @@ WEIXIN_TEST_BACKEND_URL="$FIXTURE_ORIGIN" node --test test/backend-media-integra
 ```
 
 `FIXTURE_ORIGIN` 必须是已确认的 `http://127.0.0.1:<fixture-port>`，不要使用生产后端。
-此测试只读真实 fixture 的 files/list、files/get、原件 GET，核对大小/SHA-256，
-随后用纯假微信/CDN验证流式加密及 IMAGE/VIDEO/FILE 信封；不会发送真实腾讯 HTTP 或消息。
+此测试读取真实 fixture 的 files/list、files/get、原件 GET，核对大小/SHA-256，
+用纯假微信/CDN验证流式加密及 IMAGE/VIDEO/FILE 信封，再经真实上传和 prompt 入口
+保留合成入站原件并核对有序历史；要求健康响应标识为 isolated-fixture，拒绝生产 8771 端口。
+不会发送真实腾讯 HTTP 或消息。合成受管文件只留在隔离 fixture 中，由 fixture owner 收尾。
 测试不执行 SVG 内容，不使用服务器返回的本地 path，结束后清除工作树内 scratch。
 
 ## 明确配置，不默认接任何会话
@@ -61,6 +63,7 @@ WEIXIN_TEST_BACKEND_URL="$FIXTURE_ORIGIN" node --test test/backend-media-integra
 | 配置 | 语义 |
 | --- | --- |
 | `deliveryMode` | `session`：原生排队 + 共享会话回复镜像；`correlated`：旧版独占单请求模式。旧配置缺省值仍为 `correlated`，新模板使用 `session` |
+| `nativeInterruptFollowup` | 默认 `false`，仅 `session` 可显式开启。新的绑定微信文本先中断旧主 turn，确认空闲后按序合并交接期间收到的新文本；不清原生队列、不预测用户何时说完 |
 | `statusDisplay.typing` / `statusDisplay.tools` | `session` 模式默认开启 typing；工具展示默认关闭，原生 UX 未确认，不自动降级刷聊天消息 |
 | `statusDisplay.toolFormat` | `native` 为实验性结构化事件路径；`text` 只用于显式接受普通聊天气泡的兼容展示，不是原生工具 UX |
 | `diagnostics.weixinHttp` | 默认关闭；明确授权后记录微信 API 请求/响应业务原文，滚动保留 24 小时，最多 100 MiB；见下方隐私边界 |
@@ -137,7 +140,9 @@ journalctl --user -u weixin-cockpit-bridge -n 30 --no-pager
 ```
 
 日常直接给已绑定的微信机器人发私信文本。需要 ask/plan 等选择时，打开回复里的 Cockpit 链接处理。
-可以同时在 Web 使用同一个会话；微信消息立即提交原生队列，不因阿来正在工作而扣在本地等待。
+可以同时在 Web 使用同一个会话；默认微信消息立即提交原生队列，不因阿来正在工作而扣在本地等待。
+显式开启 `nativeInterruptFollowup` 时，纯文本使用下述“先中断、后提交”试用；
+媒体消息保持 FIFO 原生排队入口，不被并入文本打断批次。
 入站支持授权私信文本、PNG/JPEG 图片、MP4/MOV 视频和普通文件及其引用上下文；
 出站已发布媒体按字节类型走 IMAGE/VIDEO/FILE。群与原生语音未接入。
 本次媒体扩展仅有隔离 fixture 测试，不能将下文旧文本/图片手机实测当作视频、文件的新实测。
@@ -255,6 +260,55 @@ token 等退出码 2 **不自动重启**，需按下文核对或重新登录。�
 不是隐藏指令，也不要求模型承诺归属。SQLite 的 inbox 是投递记录，不再另建一个等待模型完成的
 执行队列：连续微信输入可以直接进入 Cockpit 原生 Q。目标 unloaded 时由原生 prompt 自动恢复，
 不做 keepalive、复制 session 数据库或自动重放被 Web Stop 清掉的队列。
+
+### 新微信消息打断续答试用
+
+`nativeInterruptFollowup: true` 只改变该配置唯一绑定用户的**新入站文本（含引用）**。
+其它 profile 默认仍 enqueue；Web 输入、owner 回执、SSE/系统通知、重复 poll、重启前的
+inbox 和待归档 poll 批次不会被当成新的打断触发。此开关不改变人格、记忆、模型或工具权限。
+
+微信消息先和游标一起可靠保存；已有主 turn 时调用 `session/interrupt`，保留原生队列。
+等该请求得到确定回应后，再读取状态；若旧队列继续启动主 turn，继续中断，直到确认空闲。
+**所有本轮 interrupt 都必须结束后才提交新 prompt**，不会先把 B 入队再用迟到的 interrupt
+误杀 B。中断及收尾期间已经收到的连续文本，用各自原有元数据/中文引用段按顺序合为一个
+prompt；不重投 A 或整个前文。没有定时 debounce、沉默阈值或语义分类器；空闲时立即交接。
+交接之后才到达的 C 属于下一轮，可以再次中断 B。新文本绝不只保留最后一句。
+
+这是对当前共享会话主 turn 的中断，不是事务回滚：工具已产生的文件更改、派单或外部请求
+继续保留；原生操作/MCP 调用仍在处理时先等待其收尾。执行 owner 的其它 session、后台
+任务、原生队列都不取消、不删除；后台工作可能延迟空闲和新输入提交。旧队列中的 Web 输入、
+owner 结果可能已读入原生上下文，其未完成讨论回复会被本轮打断，随后新回复可利用这些
+上下文；不保证每条旧排队输入先获得独立回复。持续外部输入可能延迟交接，超过既有
+`resultTimeoutMs` 明确停止核对，不无限打断。状态读取与 Web 输入不是原子事务：
+Web 恰好在空闲确认后先启动时，本次微信仍安全 enqueue，可能等这轮 Web 回复，而不会
+再追打已提交的新微信 prompt。
+
+被打断的 ask/plan/elicitation 不会被连接器当作批准或代选答案；原生清理旧 turn 的等待
+请求，模型可以针对新输入重新询问。plan 模式仍保持 plan。没有新微信时原有 Web 选择通知
+及行为不变。`interrupted:false` 只表示当时没有可中断主 turn，不代表全 session 空闲。
+
+出站仍只依据持久历史里的完整 `assistant.message`：中断的 start/delta 半截不发送。
+已经完整的正文（包括尚在 outbox 等待发送的 owner 回执/讨论答复）照常按顺序交付，
+不猜它是否“过时”、不撤回已受理分片。它们可以与补充输入交错；没有新输入时也不会因为
+session busy 而阻塞完整输出。此试用不承诺同一主题只回复一次。
+
+每次 interrupt 先保存 `requesting`，收到确定 ACK 后保存 `draining`；超时、断连或拒绝都
+停止为 `INTERRUPT_OUTCOME_UNKNOWN`，不自动重试。连接器重启若发现未完成交接，也停止为
+`INTERRUPT_RECOVERY_REQUIRED`（请求中崩溃仍是 unknown），不拿历史消息继续打断现在的回复。
+合并 prompt 的入站记录共享同一 `submissionId`；一次 `resolve ... observe` 会观察整个
+已受理/unknown 组，不把各条原文重新提交。
+
+恢复前先停连接器，在目标 Web/API 核对原生操作已结束、队列/历史及各条输入的实际去向。
+对于**还没提交 prompt** 的中断阻塞，可显式：
+
+```sh
+node src/cli.js resolve JOB_ID enqueue --confirm --config profiles/assistant/config.json
+```
+
+这只把该轮保存的输入恢复为普通 enqueue，**不重试 interrupt**；不能用来重发已经
+提交或结果未知的 prompt。仍不确定时不要解除阻塞或反复重启。
+回退试用：安全停止连接器，把本 profile 的 `nativeInterruptFollowup` 改为 `false`，再启动。
+若有上述未完成交接，先核对并按 `enqueue` 恢复；不删 DB、不换绑定、不清队列。
 
 ### 微信引用上下文
 
@@ -514,12 +568,16 @@ hex32/base64 两种形式；image_item.aeskey 的 hex16 优先。协议允许的
 通过配置的 loopback 后端 `POST /upload`（binary application/octet-stream）保存，
 传入 source=weixin、sessionId 和稳定的“微信消息 ID + item index”sourceId。
 原件存储成功后先单独持久化 `retainedMedia`，再执行原生 enqueue；丢失上传回执可用同一身份
-安全恢复存储，但绝不因此重放 unknown prompt/send。文本逐项以换行原样连接，附件按原媒体顺序
-放入 `attachments`；交错的图文位置不伪造成模型已阅读顺序。提交正文和移除原生文件 marker 后的
+安全恢复存储，但绝不因此重放 unknown prompt/send。新入站保留 text/media 项目的原顺序，
+经 `parts` 发送交错正文和原件引用（每次最多 20 个文件，含引用附件）；这不表示模型已读懂附件。
+媒体及带受管引用附件的消息不合并进文本打断批次，也不越过 FIFO 中已有的消息。
+提交正文和移除原生文件 marker 后的
 精确可见正文分别保存，以免纯媒体或尾部空白造成错误的“未观察到 prompt”。
 每个新入站项目保存成功时，原有下载描述中的 CDN 参数/解密密钥即从该项目移除，只保留项目类型、
 位置、不可逆去重摘要和 Cockpit 受管引用/大小/SHA-256；未保存项目仍保留恢复所需描述。
 不扫描或重写旧历史 inbox/outbox/context，不改变已有 24 小时诊断策略。
+旧版已记为“不支持”的媒体重投只按旧规范化投影去重，不升级旧记录、补下载或重放旧任务；
+新入站另记版本及有序项目，后续重投会核对实际媒体摘要和顺序。
 这里的“原件”是微信协议实际交付的字节，不承诺恢复手机上传前的未压缩文件。
 
 ### 助理回复中的图片与文件

@@ -1,5 +1,6 @@
 {
   "deliveryMode": "session",
+  "nativeInterruptFollowup": false,
   "diagnostics": { "weixinHttp": false },
   "cockpit": {
     "apiUrl": "http://127.0.0.1:8771",

@@ -177,7 +177,7 @@ export async function sniffMedia(file, size) {
   }
   // ISO-BMFF video brands only: HEIF/AVIF and arbitrary filename extensions are not video.
   if (bytes.length >= 16 && bytes.toString('ascii', 4, 8) === 'ftyp'
-    && /^(isom|iso[2-6]|mp4[12]|avc1|M4V |qt  )$/u.test(bytes.toString('ascii', 8, 12))) {
+    && /^(isom|iso[2-6]|iso8|mp4[12]|avc1|M4V |MSNV|dash|qt  )$/u.test(bytes.toString('ascii', 8, 12))) {
     const length = bytes.readUInt32BE(0);
     requireThat(length >= 16 && length <= size, 'MEDIA_CORRUPT');
     return { mime: bytes.toString('ascii', 8, 12) === 'qt  ' ? 'video/quicktime' : 'video/mp4', nativeKind: 'video' };

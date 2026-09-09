@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createDecipheriv, createHash } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { CockpitClient } from '../src/cockpit.js';
-import { preparePublishedMedia, uploadPreparedMedia } from '../src/media.js';
+import { preparePublishedMedia, saveInboundMedia, uploadPreparedMedia } from '../src/media.js';
 
 const backend = process.env.WEIXIN_TEST_BACKEND_URL;
 
@@ -15,13 +16,16 @@ test('isolated real Cockpit media schema/downloads produce verified fake-CDN IMA
     assert.equal(origin.protocol, 'http:');
     assert.equal(origin.pathname, '/');
     assert.ok(!origin.username && !origin.password && !origin.search && !origin.hash);
+    assert.notEqual(origin.port, '8771', 'Never use the production backend for synthetic media writes');
+    const health = await fetch(new URL('/health', origin), { redirect: 'error', signal: AbortSignal.timeout(5000) });
+    assert.equal((await health.json()).login, 'isolated-fixture', 'An explicitly isolated fixture backend is required');
     const dir = fs.mkdtempSync(path.join(process.cwd(), '.backend-media-fixture-'));
     fs.chmodSync(dir, 0o700);
     t.after(() => fs.rmSync(dir, { recursive: true }));
     const config = {
       stateDir: dir,
       cockpit: { apiUrl: origin.origin, webUrl: origin.origin, sessionId: 'managed-media-browser-fixture' },
-      weixin: { allowedPeer: 'isolated-fixture-only' },
+      weixin: { allowedPeer: 'isolated-fixture-only', allowedAccount: 'isolated-fixture-bot' },
       limits: { requestTimeoutMs: 15000 },
     };
     const requests = [];
@@ -30,7 +34,7 @@ test('isolated real Cockpit media schema/downloads produce verified fake-CDN IMA
       fetchImpl: (input, init) => {
         const url = new URL(input);
         assert.equal(url.origin, origin.origin, 'Only the explicitly supplied loopback fixture can receive HTTP');
-        assert.ok(['/intent/files/list', '/intent/files/get'].includes(url.pathname)
+        assert.ok(['/intent/files/list', '/intent/files/get', '/upload', '/intent/prompt', '/intent/session/history'].includes(url.pathname)
           || (url.pathname.startsWith('/uploads/') && init.method === 'GET'));
         requests.push(url.pathname);
         return fetch(url, init);
@@ -43,6 +47,8 @@ test('isolated real Cockpit media schema/downloads produce verified fake-CDN IMA
       ['fixture.txt', 'file', 3, 4],
       ['fixture.svg', 'file', 3, 4],
     ];
+    const received = [];
+    const job = { id: `${config.weixin.allowedAccount}:${randomUUID()}`, peer: config.weixin.allowedPeer };
     for (const [name, kind, mediaType, itemType] of cases) {
       const file = listing.files.find(value => value.name === name);
       assert.ok(file, `Synthetic fixture ${name} must exist`);
@@ -105,9 +111,32 @@ test('isolated real Cockpit media schema/downloads produce verified fake-CDN IMA
           assert.equal(body.len, String(file.size));
           assert.equal(body.file_name, name);
         }
+        const inbound = await saveInboundMedia(config, {
+          async fetchImpl(input, init) {
+            assert.equal(new URL(input).origin, 'https://novac2c.cdn.weixin.qq.com');
+            assert.equal(new URL(input).pathname, '/c2c/download');
+            assert.equal(init.headers, undefined);
+            // Feed the exact synthetic original through native AES/CDN decoding,
+            // then the real Cockpit streaming upload route. No Tencent request.
+            return new Response(Readable.toWeb(fs.createReadStream(prepared.file)
+              .pipe(createCipheriv('aes-128-ecb', Buffer.from(upload.aeskey, 'hex'), null))));
+          },
+        }, cockpit, job, { index: received.length, item });
+        assert.equal(inbound.sha256, file.sha256);
+        assert.equal(inbound.size, file.size);
+        if (kind === 'file') assert.equal(inbound.name, name);
+        received.push(inbound);
       } finally { await prepared.remove(); }
     }
     assert.equal(requests.filter(value => value === '/intent/files/get').length, 4);
     assert.equal(requests.filter(value => value.startsWith('/uploads/')).length, 4);
+    assert.equal(requests.filter(value => value === '/upload').length, 4);
+    const parts = [{ type: 'text', text: 'Real backend ordered fixture start\n' },
+      ...received.flatMap(attachment => [{ type: 'file', attachment }, { type: 'text', text: '\nnext fixture\n' }])];
+    await cockpit.prompt('', undefined, undefined, parts);
+    const history = await cockpit.call('session/history', { sessionId: config.cockpit.sessionId, limit: 10 });
+    const message = history.messages.findLast(value => value.role === 'user');
+    assert.deepEqual(message.parts.map(part => part.type === 'text' ? part.text : part.attachment.url),
+      parts.map(part => part.type === 'text' ? part.text : part.attachment.url));
     assert.deepEqual(fs.readdirSync(path.join(dir, 'media-work')), []);
   });

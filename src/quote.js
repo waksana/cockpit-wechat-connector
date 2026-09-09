@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { object } from './common.js';
+import { object, requireThat } from './common.js';
 import { quotedInput } from './quote-display.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -155,6 +155,38 @@ export function retainedQuoteAttachments(job, store, config) {
   if (!job.quotes?.length) return [];
   return quoteContext(job, store, config).flatMap(context => context.resolution === 'exact-local-id'
     ? context.source.items.flatMap(item => item.attachment ? [item.attachment] : []) : []);
+}
+
+export function inputParts(job, store, config) {
+  const parts = [];
+  const addText = text => {
+    if (parts.at(-1)?.type === 'text') parts.at(-1).text += text;
+    else parts.push({ type: 'text', text });
+  };
+  if (job.inputItems) {
+    addText(inputPrompt({ ...job, original: '' }, store, config));
+    for (const [index, item] of job.inputItems.entries()) {
+      if (index) addText('\n');
+      if (item.type === 'text') addText(item.text);
+      else {
+        const attachment = job.retainedMedia?.[item.index];
+        requireThat(attachment, 'RETAINED_MEDIA_MISSING');
+        parts.push({ type: 'file', attachment });
+      }
+    }
+  } else {
+    // Compatibility for an unpublished/older saved media input without item order.
+    for (const attachment of Object.values(job.retainedMedia ?? {})) parts.push({ type: 'file', attachment });
+    addText(inputPrompt(job, store, config));
+  }
+  const attached = new Set(parts.flatMap(part => part.type === 'file' ? [part.attachment.url] : []));
+  for (const attachment of retainedQuoteAttachments(job, store, config)) {
+    if (attached.has(attachment.url)) continue;
+    addText('\n[引用原件附件，仅作背景；尚未声明模型已读取]\n');
+    parts.push({ type: 'file', attachment });
+    attached.add(attachment.url);
+  }
+  return parts;
 }
 
 export function recordDelivery(job, part, receipt) {

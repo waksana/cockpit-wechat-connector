@@ -10,6 +10,7 @@ import { Store } from '../src/storage.js';
 import { deliveryCheckpoint } from '../src/cockpit.js';
 import { normalizeBatch } from '../src/weixin.js';
 import { replyParts } from '../src/reply.js';
+import { incomingQuoteItems } from '../src/quote.js';
 import { cleanMediaScratch, inboundMediaUrl, mediaKey, MEDIA_MAX_BYTES, publishedMediaPath } from '../src/media.js';
 
 const key = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
@@ -59,9 +60,13 @@ test('inbound mixed image/video/file stores original bytes before native enqueue
   await f.bridge.receive(); await f.bridge.step();
   assert.equal(f.prompts.length, 1);
   assert.equal(f.prompts[0].mode, 'enqueue');
-  assert.ok(f.prompts[0].text.endsWith('First line\nLast line'));
-  assert.deepEqual(f.prompts[0].attachments.map(value => [value.kind, value.mime]),
+  assert.equal(f.prompts[0].text, '');
+  assert.equal(f.prompts[0].attachments, undefined);
+  assert.ok(f.prompts[0].parts[0].text.endsWith('First line\n'));
+  assert.deepEqual(f.prompts[0].parts.filter(part => part.type === 'file').map(part => [part.attachment.kind, part.attachment.mime]),
     [['image', 'image/png'], ['file', 'video/mp4'], ['file', 'application/octet-stream']]);
+  assert.deepEqual(f.prompts[0].parts.map(part => part.type === 'file' ? part.attachment.mime : part.text.includes('Last line') ? 'last-caption' : 'text'),
+    ['text', 'image/png', 'text', 'video/mp4', 'last-caption', 'application/octet-stream']);
   const posts = f.requests.filter(row => row.url.startsWith('/upload?'));
   assert.deepEqual(posts.map(row => row.bytes), [testPng, mp4, file]);
   assert.ok(posts.every(row => row.headers['content-type'] === 'application/octet-stream'));
@@ -80,6 +85,56 @@ test('inbound mixed image/video/file stores original bytes before native enqueue
     assert.equal(f.prompts.length, 1);
     assert.equal(f.downloads.length, 3);
   } finally { store.close(); }
+});
+
+for (const [type, bytes] of [[2, testPng], [5, mp4], [4, file]]) {
+  test(`legacy unsupported media type ${type} remains terminal on redelivery without upgrading or blocking the batch`, async t => {
+    const message = incoming({ item_list: [{ type: 1, text_item: { text: 'old caption' } }, item(type, bytes)] });
+    const f = await mediaFixture(t, { batch: [message] });
+    const legacy = { id: `${f.config.weixin.allowedAccount}:${message.message_id}`, marker: 'legacy-media',
+      status: 'done', receivedAt: 1, peer: message.from_user_id, contextToken: message.context_token,
+      kind: 'unsupported', original: '', quoteItems: incomingQuoteItems(message.item_list) };
+    f.store.ingest([legacy], 'old-cursor', 20);
+    f.store.set('pendingBatch', { msgs: [message], get_updates_buf: 'new-cursor' });
+    await f.bridge.receive(); await f.bridge.step();
+    assert.deepEqual(f.store.job(legacy.id), legacy);
+    assert.equal(f.store.get('pendingBatch'), null);
+    assert.equal(f.store.get('cursor'), 'new-cursor');
+    assert.equal(f.downloads.length, 0);
+    assert.equal(f.prompts.length, 0);
+    f.store.set('pendingBatch', { msgs: [incoming({ message_id: 999 })], get_updates_buf: 'next-cursor' });
+    await f.bridge.receive(); await f.bridge.step();
+    assert.equal(f.prompts.length, 1, 'new text is not stranded behind a legacy media replay');
+  });
+}
+
+test('fresh media stays between text interruption batches and enters the native queue exactly once', async t => {
+  const f = await mediaFixture(t, { status: 'running', batch: [
+    incoming({ message_id: 41, item_list: [{ type: 1, text_item: { text: 'first text' } }] }),
+    incoming({ message_id: 42, item_list: [{ type: 1, text_item: { text: 'image caption' } }, item(2, testPng)] }),
+    incoming({ message_id: 43, item_list: [{ type: 1, text_item: { text: 'last text' } }] }),
+  ] });
+  f.config.nativeInterruptFollowup = true;
+  await f.bridge.receive(); await f.bridge.step();
+  assert.equal(f.prompts.length, 0);
+  assert.equal(f.downloads.length, 0);
+  f.state.status = 'idle';
+  await f.bridge.step();
+  assert.equal(f.prompts.length, 1);
+  assert.ok(f.prompts[0].text.endsWith('first text'));
+  await f.bridge.step();
+  assert.equal(f.prompts.length, 2);
+  assert.ok(f.prompts[1].parts[0].text.includes('image caption'));
+  assert.equal(f.prompts[1].parts.filter(part => part.type === 'file').length, 1);
+  await f.bridge.step();
+  assert.equal(f.prompts.length, 2);
+  f.state.status = 'idle';
+  await f.bridge.step();
+  assert.equal(f.prompts.length, 3);
+  assert.ok(f.prompts[2].text.endsWith('last text'));
+  assert.equal(f.downloads.length, 1);
+  assert.deepEqual(f.requests.filter(row => ['/intent/prompt', '/intent/session/interrupt'].includes(row.url)).map(row => row.url),
+    ['/intent/session/interrupt', '/intent/prompt', '/intent/prompt', '/intent/session/interrupt', '/intent/prompt']);
 });
 
 test('partial inbound storage drops only retained CDN descriptors while immutable dedup survives retry', async t => {
@@ -297,12 +352,12 @@ test('empty ordinary files retain a valid native zero-byte FILE envelope', async
 test('ordered native parts ignore duplicate legacy fields and quoted retained media attaches exact references', async t => {
   const f = await mediaFixture(t, { batch: [incoming({ item_list: [item(2, testPng)] })] });
   await f.bridge.receive(); await f.bridge.step();
-  const retained = f.prompts[0].attachments[0];
+  const retained = f.prompts[0].parts.find(part => part.type === 'file').attachment;
   f.state.batch = [incoming({ message_id: 43, item_list: [{ type: 1, text_item: { text: 'This image?' },
     ref_msg: { svr_id: '42', message_item: { type: 2 } } }] })];
   await f.bridge.receive(); await f.bridge.step();
-  assert.deepEqual(f.prompts[1].attachments, [retained]);
-  assert.match(f.prompts[1].text, /原件已保留并附上/);
+  assert.deepEqual(f.prompts[1].parts.filter(part => part.type === 'file').map(part => part.attachment), [retained]);
+  assert.match(f.prompts[1].parts.filter(part => part.type === 'text').map(part => part.text).join(''), /原件已保留并附上/);
   assert.equal(f.downloads.length, 1);
   const attachment = { kind: 'file', name: 'file', url: '/uploads/a.svg' };
   const message = { parts: [{ type: 'text', text: 'before' }, { type: 'file', attachment },

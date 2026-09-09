@@ -82,13 +82,24 @@ export class Store {
       let seq = this.db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM jobs').get().n;
       const active = this.jobs().filter(job => !['done', 'rejected', 'abandoned'].includes(job.status)).length;
       const unique = new Map();
-      const payload = job => JSON.stringify([job.peer, job.kind, job.original, job.status === 'rejected' ? job.reason : null,
-        job.quotes ?? null, job.mediaFingerprint
-          ?? (job.media ? createHash('sha256').update(JSON.stringify(job.media)).digest('hex') : null)]);
+      const payload = (job, legacy = false) => JSON.stringify([
+        job.peer, job.kind, job.original, job.status === 'rejected' ? job.reason : null, job.quotes ?? null,
+        ...(legacy ? [] : [job.mediaFingerprint
+          ?? (job.media ? createHash('sha256').update(JSON.stringify(job.media)).digest('hex') : null)]),
+      ]);
       for (const job of jobs) {
         const previous = unique.get(job.id) ?? this.job(job.id);
         if (previous) {
-          requireThat(payload(previous) === payload(job), 'DUPLICATE_MESSAGE_CHANGED');
+          if (previous.inputVersion === undefined && !previous.media && !previous.mediaFingerprint && job.inputVersion === 2) {
+            // Old unsupported media was never read. Compare its original projection,
+            // without upgrading the durable job or replaying it as a new media input.
+            requireThat(job.legacyInput && payload(previous, true)
+              === payload({ ...job, ...job.legacyInput }, true), 'DUPLICATE_MESSAGE_CHANGED');
+          } else {
+            requireThat(payload(previous) === payload(job), 'DUPLICATE_MESSAGE_CHANGED');
+            if (previous.inputVersion === 2) requireThat(job.inputVersion === 2
+              && JSON.stringify(previous.inputItems ?? null) === JSON.stringify(job.inputItems ?? null), 'DUPLICATE_MESSAGE_CHANGED');
+          }
           if (previous.quoteItems && job.quoteItems) requireThat(
             JSON.stringify(previous.quoteItems) === JSON.stringify(job.quoteItems), 'DUPLICATE_MESSAGE_CHANGED');
         }
@@ -106,6 +117,16 @@ export class Store {
     });
   }
   recover() {
+    const round = this.get('nativeFollowup');
+    if (round && round.phase !== 'blocked') {
+      this.transaction(() => {
+        round.reason = round.phase === 'requesting' ? 'INTERRUPT_OUTCOME_UNKNOWN' : 'INTERRUPT_RECOVERY_REQUIRED';
+        round.phase = 'blocked'; this.set('nativeFollowup', round);
+        const job = this.job(round.leaderId);
+        requireThat(job, 'INTERRUPT_INBOX_MISSING');
+        job.status = 'blocked'; job.reason = round.reason; this.save(job);
+      });
+    }
     for (const job of this.jobs()) {
       if (job.status === 'prompting') {
         job.status = 'blocked'; job.reason = 'PROMPT_OUTCOME_UNKNOWN'; this.save(job);
@@ -121,6 +142,7 @@ export class Store {
     return {
       cursorSaved: Boolean(this.get('cursor')),
       bindingSaved: Boolean(this.get('binding')),
+      nativeFollowup: this.get('nativeFollowup'),
       statusDisplay: display ? {
         typingMayBeActive: Boolean(display.typingMayBeActive),
         toolProgressAccepted: phases.filter(phase => phase.status === 'accepted').length,

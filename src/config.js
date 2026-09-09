@@ -32,6 +32,9 @@ export function validateConfig(raw, configPath) {
   for (const field of ['sessionId', 'cwd']) requireThat(typeof raw.cockpit[field] === 'string', 'INVALID_CONFIG');
   for (const field of ['allowedAccount', 'allowedPeer']) requireThat(typeof raw.weixin[field] === 'string', 'INVALID_CONFIG');
   requireThat(raw.deliveryMode === undefined || ['correlated', 'session'].includes(raw.deliveryMode), 'INVALID_DELIVERY_MODE');
+  requireThat(raw.nativeInterruptFollowup === undefined || typeof raw.nativeInterruptFollowup === 'boolean',
+    'INVALID_NATIVE_INTERRUPT_FOLLOWUP');
+  requireThat(!raw.nativeInterruptFollowup || raw.deliveryMode === 'session', 'INTERRUPT_REQUIRES_SESSION_MODE');
   requireThat(raw.statusDisplay === undefined || object(raw.statusDisplay), 'INVALID_STATUS_DISPLAY');
   requireThat(raw.diagnostics === undefined || (object(raw.diagnostics)
     && Object.keys(raw.diagnostics).every(key => key === 'weixinHttp')
@@ -52,6 +55,7 @@ export function validateConfig(raw, configPath) {
   ]) requireThat(Number.isInteger(limits[key]) && limits[key] >= min && limits[key] <= max, 'INVALID_LIMITS');
   return {
     deliveryMode: raw.deliveryMode ?? 'correlated',
+    nativeInterruptFollowup: raw.nativeInterruptFollowup ?? false,
     statusDisplay,
     diagnostics: { weixinHttp: raw.diagnostics?.weixinHttp ?? false },
     cockpit: { ...raw.cockpit, apiUrl: origin(raw.cockpit.apiUrl, true), webUrl: origin(raw.cockpit.webUrl, true) },

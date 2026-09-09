@@ -184,8 +184,15 @@ export function normalizeBatch(messages, config) {
     const media = supported ? message.item_list.flatMap((item, index) => [2, 4, 5].includes(item.type)
       ? [{ index, item: { type: item.type, [{ 2: 'image_item', 4: 'file_item', 5: 'video_item' }[item.type]]:
         item[{ 2: 'image_item', 4: 'file_item', 5: 'video_item' }[item.type]] } }] : []) : [];
+    const textOnly = message.item_list.length > 0 && message.item_list.every(item =>
+      object(item) && item.type === 1 && object(item.text_item) && typeof item.text_item.text === 'string');
+    const legacyOriginal = textOnly ? original : '';
     return { ...base, peer: message.from_user_id, contextToken: message.context_token,
       kind: supported && (original.trim() || quotes.length || media.length) ? 'text' : 'unsupported', original,
+      inputVersion: 2,
+      legacyInput: { kind: textOnly && (legacyOriginal.trim() || quotes.length) ? 'text' : 'unsupported', original: legacyOriginal },
+      ...(media.length ? { inputItems: message.item_list.map((item, index) => item.type === 1
+        ? { type: 'text', text: item.text_item.text } : { type: 'media', index }) } : {}),
       ...(media.length ? { media, mediaFingerprint: createHash('sha256').update(JSON.stringify(media)).digest('hex') } : {}),
       quoteItems: incomingQuoteItems(message.item_list), ...(quotes.length ? { quotes } : {}) };
   });

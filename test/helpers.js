@@ -79,7 +79,7 @@ export async function fixture(t, options = {}) {
     if (req.url.startsWith('/capabilities?')) {
       const name = new URL(req.url, 'http://mock').searchParams.get('name');
       const fields = name === 'prompt' ? ['sessionId', 'text', 'mode'] :
-        name === 'session/get' ? ['sessionId'] : ['sessionId', 'beforeMsgId', 'limit', 'details'];
+        ['session/get', 'session/interrupt'].includes(name) ? ['sessionId'] : ['sessionId', 'beforeMsgId', 'limit', 'details'];
       return reply({ name, inputSchema: { type: 'object', properties: Object.fromEntries(fields.map(field =>
         [field, field === 'mode' ? { type: 'string', enum: ['enqueue', 'immediate'] } : { type: 'string' }])) },
       resultSchema: { type: 'object' } });
@@ -92,6 +92,7 @@ export async function fixture(t, options = {}) {
         queue: state.queue, ask: state.ask, planRequest: state.planRequest, elicitation: state.elicitation,
         nativeProcessing: state.nativeProcessing ?? state.status === 'running',
         activeSubagents: state.activeSubagents ?? 0, activeMcpOperations: state.activeMcpOperations ?? 0,
+        activeOperations: state.activeOperations ?? 0,
         closing: state.closing ?? false, cancelling: state.cancelling ?? false,
         loading: state.loading ?? false, compacting: state.compacting ?? false,
       } });
@@ -115,7 +116,8 @@ export async function fixture(t, options = {}) {
         return reply({ ok: true, queued: true });
       }
       if (!state.noMarker) state.messages.push({ id: `u${prompts.length}`, role: 'user',
-        content: data.attachments?.length ? data.text.trim() : data.text, timestamp: 10 });
+        content: data.parts ? data.parts.filter(part => part.type === 'text').map(part => part.text).join('').trim()
+          : data.attachments?.length ? data.text.trim() : data.text, timestamp: 10 });
       state.status = state.earlyIdle ? 'idle' : 'running';
       if (state.promptFault === 'disconnect') return res.destroy();
       if (state.promptFault === 'hold') {
@@ -124,6 +126,13 @@ export async function fixture(t, options = {}) {
       }
       if (state.promptFault === 'schema') return reply({ requestId: 'NONEXISTENT_CONTRACT' });
       return reply({ ok: true, queued: false });
+    }
+    if (req.url === '/intent/session/interrupt') {
+      if (state.onInterrupt) await state.onInterrupt();
+      if (state.interruptFault === 'disconnect') return res.destroy();
+      if (state.interruptFault === 'schema') return reply({ ok: true });
+      if (state.interruptFault === 'reject') return reply({ error: 'operation in progress' }, 409);
+      return reply({ ok: true, interrupted: state.interrupted ?? true });
     }
     if (req.url === '/weixin/ilink/bot/getupdates') {
       if (state.pollHold) return;
