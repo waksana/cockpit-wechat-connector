@@ -1,6 +1,6 @@
 import { object, requireThat, splitText } from './common.js';
 import { renderWeixinAttachment, renderWeixinLinks } from './links.js';
-import { publishedImagePath } from './image.js';
+import { publishedMediaPath } from './media.js';
 
 // Code is display text, not an instruction to upload an image appearing in an example.
 function codeSections(content) {
@@ -64,8 +64,30 @@ function codeSections(content) {
   return sections;
 }
 
-export function replyParts(content, config, attachment) {
+export function replyParts(content, config, attachment, message) {
   requireThat(typeof content === 'string' && content.length <= 1000000, 'EMPTY_OR_OVERSIZED_REPLY');
+  const attachmentPart = attachment => {
+    requireThat(object(attachment) && ['image', 'file'].includes(attachment.kind)
+      && typeof attachment.name === 'string' && attachment.name.length <= 1000
+      && typeof attachment.url === 'string' && attachment.url.length <= 2048, 'INVALID_REPLY_ATTACHMENT');
+    const uploadPath = publishedMediaPath(attachment.url, config.cockpit.webUrl);
+    if (uploadPath) return [{ kind: attachment.kind === 'image' ? 'image' : 'media', uploadPath }];
+    return splitText(renderWeixinAttachment(attachment, config.cockpit.webUrl),
+      config.limits.textBytes, config.limits.maxReplyParts).map(value => ({ kind: 'text', value }));
+  };
+  if (message?.parts?.length) {
+    requireThat(Array.isArray(message.parts) && message.parts.length <= 1000, 'INVALID_REPLY_PARTS');
+    const ordered = [];
+    for (const part of message.parts) {
+      requireThat(object(part) && ['text', 'file'].includes(part.type), 'INVALID_REPLY_PARTS');
+      if (part.type === 'text') {
+        requireThat(typeof part.text === 'string', 'INVALID_REPLY_PARTS');
+        if (part.text.trim()) ordered.push(...replyParts(part.text, config));
+      } else ordered.push(...attachmentPart(part.attachment));
+    }
+    requireThat(ordered.length > 0 && ordered.length <= config.limits.maxReplyParts, 'TOO_MANY_REPLY_PARTS');
+    return ordered;
+  }
   const sections = codeSections(content);
   const references = new Map();
   const key = value => value.trim().replace(/\s+/gu, ' ').toLowerCase();
@@ -87,17 +109,17 @@ export function replyParts(content, config, attachment) {
     text = '';
   };
   const render = value => renderWeixinLinks(value, config.cockpit.webUrl, references);
-  const images = /(?<!\\)!\[([^[\]\n]{0,200})\](?:\([ \t]*(?:<([^>\n]{1,2048})>|([^\s()[\]]{1,2048}))(?:[ \t]+["'][^"\n]{0,200}["'])?[ \t]*\)|\[([^[\]\n]{0,200})\])?/gu;
+  const images = /(?<![\\!])!?\[([^[\]\n]{0,200})\](?:\([ \t]*(?:<([^>\n]{1,2048})>|([^\s()[\]]{1,2048}))(?:[ \t]+["'][^"\n]{0,200}["'])?[ \t]*\)|\[([^[\]\n]{0,200})\])?/gu;
   for (const section of sections) {
     if (section.code) { text += section.value; continue; }
     let last = 0;
     for (const match of section.value.matchAll(images)) {
       text += render(section.value.slice(last, match.index));
       const target = match[2] ?? match[3] ?? references.get(key(match[4] || match[1])) ?? '';
-      const uploadPath = publishedImagePath(target, config.cockpit.webUrl);
+      const uploadPath = publishedMediaPath(target, config.cockpit.webUrl);
       if (uploadPath) {
         flush();
-        parts.push({ kind: 'image', uploadPath });
+        parts.push({ kind: match[0].startsWith('!') && /\.(?:png|jpe?g)$/iu.test(uploadPath) ? 'image' : 'media', uploadPath });
       } else {
         text += render(match[0]);
       }
@@ -106,14 +128,11 @@ export function replyParts(content, config, attachment) {
     text += render(section.value.slice(last));
   }
   flush();
-  if (attachment !== undefined) {
-    requireThat(object(attachment) && ['image', 'file'].includes(attachment.kind)
-      && typeof attachment.name === 'string' && attachment.name.length <= 1000
-      && typeof attachment.url === 'string' && attachment.url.length <= 2048, 'INVALID_REPLY_ATTACHMENT');
-    const uploadPath = attachment.kind === 'image' ? publishedImagePath(attachment.url, config.cockpit.webUrl) : null;
-    if (uploadPath) parts.push({ kind: 'image', uploadPath });
-    else parts.push(...splitText(renderWeixinAttachment(attachment, config.cockpit.webUrl),
-      config.limits.textBytes, config.limits.maxReplyParts).map(value => ({ kind: 'text', value })));
+  if (message?.attachments !== undefined) requireThat(Array.isArray(message.attachments), 'INVALID_REPLY_ATTACHMENT');
+  for (const value of [...(message?.attachments ?? []), ...(attachment === undefined ? [] : [attachment])]) {
+    for (const part of attachmentPart(value)) {
+      if (!part.uploadPath || !parts.some(existing => existing.uploadPath === part.uploadPath)) parts.push(part);
+    }
   }
   requireThat(parts.length > 0, 'EMPTY_OR_OVERSIZED_REPLY');
   requireThat(parts.length <= config.limits.maxReplyParts, 'TOO_MANY_REPLY_PARTS');

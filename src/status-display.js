@@ -46,6 +46,7 @@ export class StatusDisplay {
   toolFormat() { return this.config.statusDisplay.toolFormat ?? 'native'; }
 
   async updateTyping(meta, context, signal) {
+    if (this.stopping?.()) return;
     if (!this.config.statusDisplay.typing) return;
     const now = Date.now();
     const active = replying(meta);
@@ -62,7 +63,7 @@ export class StatusDisplay {
         this.refreshAt = now + (this.ticket ? 3600000 : 60000);
         if (!this.ticket) this.log('TYPING_UNAVAILABLE NO_TICKET');
       }
-      if (!this.ticket) return;
+      if (!this.ticket || this.stopping?.()) return;
       if (!active) { await this.cancelTyping(signal); return; }
       this.typingAttempted = true;
       this.state.typingMayBeActive = true; this.save();
@@ -179,6 +180,7 @@ export class StatusDisplay {
   }
 
   async deliverProgress(events, context, contextHash, format, signal) {
+    if (this.stopping?.()) return false;
     let items;
     const first = events[0];
     if (format === 'text') {
@@ -219,11 +221,14 @@ export class StatusDisplay {
   }
 
   async tick(signal) {
+    if (this.stopping?.()) return;
     const context = this.store.jobs().findLast(job => ['text', 'unsupported'].includes(job.kind)
       && job.peer === this.config.weixin.allowedPeer && job.contextToken);
     if (!context) return;
     const meta = await this.cockpit.meta(signal);
+    if (this.stopping?.()) return;
     await this.updateTyping(meta, context, signal);
+    if (this.stopping?.()) return;
     if (!this.config.statusDisplay.tools) return;
     const checkpoint = this.store.get('historyCheckpoint');
     if (!checkpoint) return;
@@ -239,23 +244,24 @@ export class StatusDisplay {
     await this.sendTools(context, signal);
   }
 
-  async run(signal) {
+  async run(signal, stopSignal = signal) {
+    this.stopping = () => stopSignal.aborted;
     let previousError;
     try {
-      while (!signal.aborted) {
+      while (!stopSignal.aborted) {
         try {
           await this.tick(signal);
           if (previousError) this.log('STATUS_READ_RECOVERED');
           previousError = undefined;
         } catch (error) {
           if (!(error instanceof BridgeError)) throw error;
-          if (signal.aborted) break;
+          if (stopSignal.aborted) break;
           const code = errorCode(error);
           if (code !== previousError) this.log(`STATUS_UNAVAILABLE ${code}`);
           previousError = code;
         }
-        try { await sleep(this.config.limits.statusIntervalMs, signal); }
-        catch (error) { if (!signal.aborted) throw error; }
+        try { await sleep(this.config.limits.statusIntervalMs, stopSignal); }
+        catch (error) { if (!stopSignal.aborted) throw error; }
       }
     } finally {
       // This only clears Weixin display state. It never interrupts or wakes a Copilot session.

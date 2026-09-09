@@ -89,12 +89,12 @@ test('account/peer/group rejection and unsupported media notice without download
     incoming({ message_id: 1, from_user_id: 'outsider' }),
     incoming({ message_id: 2, to_user_id: 'other-bot' }),
     incoming({ message_id: 3, group_id: 'group-1' }),
-    incoming({ message_id: 4, item_list: [{ type: 2, image_item: { url: 'https://private.invalid' } }] }),
+    incoming({ message_id: 4, item_list: [{ type: 3, voice_item: { url: 'https://private.invalid' } }] }),
   ] });
   await f.bridge.receive(); await f.drain();
   assert.equal(f.prompts.length, 0);
   assert.equal(f.store.jobs().filter(job => job.status === 'rejected').length, 3);
-  assert.ok(f.sent[0].msg.item_list[0].text_item.text.includes('只支持私信纯文本'));
+  assert.ok(f.sent[0].msg.item_list[0].text_item.text.includes('不支持的项目'));
   assert.ok(f.requests.every(req => !req.url.includes('upload') && !req.url.includes('private')));
 });
 

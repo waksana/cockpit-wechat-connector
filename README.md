@@ -42,6 +42,18 @@ npm test
 不要将多份不同配置放在同一个目录共用状态。配置、凭据、SQLite/WAL、`.env`、日志均被 gitignore。
 `login` 和 `run` 会访问真实服务，只有经服务所有者授权且明确绑定后才能使用。
 
+跨仓媒体集成测试默认跳过。只有在已启动的 **COCKPIT_NO_BOOT 隔离后端** 中准备好
+`managed-media-browser-fixture` 会话及 synthetic fixture.png/mp4/txt/svg 后，才显式设置：
+
+```sh
+WEIXIN_TEST_BACKEND_URL="$FIXTURE_ORIGIN" node --test test/backend-media-integration.test.js
+```
+
+`FIXTURE_ORIGIN` 必须是已确认的 `http://127.0.0.1:<fixture-port>`，不要使用生产后端。
+此测试只读真实 fixture 的 files/list、files/get、原件 GET，核对大小/SHA-256，
+随后用纯假微信/CDN验证流式加密及 IMAGE/VIDEO/FILE 信封；不会发送真实腾讯 HTTP 或消息。
+测试不执行 SVG 内容，不使用服务器返回的本地 path，结束后清除工作树内 scratch。
+
 ## 明确配置，不默认接任何会话
 
 以 `config.example.json` 为模板。`init` 得到的账号、对端、sessionId、cwd 为空，不能运行收发。
@@ -113,20 +125,22 @@ node src/cli.js run
 
 当前部署使用 `deploy/weixin-cockpit-bridge.service`，以 `honglai` 用户运行，不需要 OpenClaw。
 用户级 systemd 配合已开启的 linger，在服务器启动后运行，不要求保持 Web/SSH 登录。
-只在首次安装时复制 unit；调整源码前先停服务，完成后再启动，避免运行中混用版本。
+只在首次安装时复制 unit；调整源码前先按下方 drain 边界让进程完全退出，完成后再启动，
+避免运行中混用版本。不要把 `systemctl stop` 的信号/强杀超时当作安全排空机制。
 
 ```sh
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 systemctl --user status weixin-cockpit-bridge
-systemctl --user stop weixin-cockpit-bridge
 systemctl --user start weixin-cockpit-bridge
 journalctl --user -u weixin-cockpit-bridge -n 30 --no-pager
 ```
 
 日常直接给已绑定的微信机器人发私信文本。需要 ask/plan 等选择时，打开回复里的 Cockpit 链接处理。
 可以同时在 Web 使用同一个会话；微信消息立即提交原生队列，不因阿来正在工作而扣在本地等待。
-入站支持私信文本及其微信引用上下文，出站支持文本和已发布 PNG/JPEG 原生图片；群、入站图片/文件/语音未接入。
+入站支持授权私信文本、PNG/JPEG 图片、MP4/MOV 视频和普通文件及其引用上下文；
+出站已发布媒体按字节类型走 IMAGE/VIDEO/FILE。群与原生语音未接入。
+本次媒体扩展仅有隔离 fixture 测试，不能将下文旧文本/图片手机实测当作视频、文件的新实测。
 服务日志只含本地关联编号、阶段及脱敏错误码；不记录聊天正文或 token。
 
 ### 已授权的微信 HTTP 诊断
@@ -140,7 +154,7 @@ journalctl --user -u weixin-cockpit-bridge -n 30 --no-pager
 授权头、cookie、token、context_token、typing_ticket、二维码、媒体密钥、签名参数、轮询游标
 及 URL 查询值均遮掉；非当前唯一绑定私信来源的入站消息整条省略。用户正文不截短。
 非 JSON 响应只记字节数、哈希和省略原因，避免错误页面回显秘密；超过原有 4 MiB 读取上限
-或读取失败明确标记，不冒充完整记录。CDN 图片上传记录状态、长度、哈希和脱敏头，不另存图片
+或读取失败明确标记，不冒充完整记录。CDN 媒体上传记录状态、长度、哈希和脱敏头，不另存媒体
 或密文副本；不记录 Cockpit 请求/会话历史，也不下载引用媒体。
 
 每次记录和启动时删除超过 24 小时的数据（停机期间不运行清理）；启用 SQLite secure_delete，
@@ -149,11 +163,72 @@ journalctl --user -u weixin-cockpit-bridge -n 30 --no-pager
 `WEIXIN_DIAGNOSTICS_*_FAILED`，不把已经受理的发送改判 unknown，也不触发重发。
 重新启用后不能恢复先前未记录的数据；这些诊断不充当消息映射或投递状态数据库。
 
-`stop` 只停止连接器，不取消已提交的 Copilot 工作、不清除它的队列。再次 `start` 读取本地状态恢复；
+支持 drain 的 runner 收到 `stop`、SIGINT 或 SIGTERM 后停止接收/开始新工作，等待已开始的 prompt、
+原生发送、CDN 上传或工具状态发送按原请求超时自然返回并落盘；停止信号不 abort 这些请求。
+只读 poll/SSE/等待会立即取消。当前上传完成后可留作待发送，不启动下一个媒体发送/分片/输入。
+重复 SIGINT/SIGTERM 不升级为强停。typing 清理保持原有最多 5 秒尝试。
+这只停止连接器，不取消已提交的 Copilot 工作、不清除它的队列。再次 `start` 读取本地状态恢复；
 请求或回复曾处于不确定发送状态时会明确停住，不能通过反复重启强行重放。
 网络读取故障采用有界退避，耗尽后退出码 75，服务每 30 秒重新尝试启动；应用错误/unknown/过期
 token 等退出码 2 **不自动重启**，需按下文核对或重新登录。异常硬退出留下的锁也需要先核对再 unlock。
 首次安装/启用的是这个独立服务，不需要重启 Cockpit。
+
+### 安全发布：先确认运行中进程的 drain 能力
+
+**磁盘上的新代码不能追溯改变已运行的旧 Node 进程。** 新 runner 在其私有 `run.lock` 中声明
+`drainProtocol: 1`；`status` 展示 `drainSupported`/`drainRequested`。新的 `stop` 命令在旧锁
+未声明支持时明确拒绝 `RUNNER_DRAIN_UNAVAILABLE`，不会写旧进程会立即 abort 的 stop 控制文件。
+不要伪造该字段、手写 stop.json、删除锁或用旧版 stop 绕过拒绝。
+
+旧版运行时的 SIGTERM/stop 会 abort 共享请求信号；一次“当前没有 sending”的状态采样不能消除
+下一 tick 发起发送的竞态。因此**首轮旧进程→支持 drain 的新进程交接不能冒称已有无损停机保证**。
+若当前进程 `drainSupported=false`，发布必须停在这个边界，由实际 owner 确定可验证的首轮交接方式；
+不强停、不热替换运行代码、不擅自取消 Cockpit 工作，也不通过改 binding/inbox/outbox 伪造已排空。
+
+此结论还通过**精确快照 `397218e` 的旧 CLI/runner**在独立假账号 fixture 中复现，并非用新代码
+测试代替旧进程证据。旧 `src/cli.js:71-74,136-140` 将 SIGTERM/stop 送进同一个 AbortController；
+旧 `src/bridge.js:202-218,240-247` 把该信号传给 native send，取消后保存 unknown，guard 又可能因
+信号已 aborted 不上报失败。因此旧进程的**退出码 0 和锁释放也不等于已安全排空**：
+
+| 精确旧代码隔离实验 | 结果 |
+| --- | --- |
+| 持有原生 IMAGE 发送回执，再 SIGTERM | 在途 HTTP 被 abort；exit 0；outbox unknown，job blocked，lastError=STOPPED |
+| 持有同样回执，再执行旧 stop 命令 | 同样 abort/exit 0/unknown；不是等待回执 |
+| 在上述状态重新运行旧 CLI | exit 2 阻断，原生请求仍只有一次；不会自动重放，但不能撤销已发生的中断 |
+
+首次切换的真实可行边界：
+
+- 若旧进程**已经退出**，可先核对并保留其真实终态，再部署/启动新代码；已有 unknown 必须继续
+  阻断。这是退出后的安全恢复，不是保证旧进程此前退出未中断请求。
+- 若旧进程仍存活，当前旧协议没有“先关闭新发送入口、再等在途回执”的原子停止操作。
+  在本任务的“不截断、不强停、不改状态”约束下，**没有可声称无竞态的现成首次停机命令**。
+  需要 owner 另外提供已证明的运行时协作停止入口，或另行明确改变首次切换的风险授权；
+  本交付不自动选择后者，也不通过主动制造故障让旧服务退出。
+- “让用户暂时不发消息、等待 session idle、看到 outbox 没有 sending，再执行 stop”
+  只能降低风险，不能排除历史/SSE/其它会话输出在检查与停止之间出现，不能用作无竞态证明。
+- 旧 stop + 保留 unknown 可以维持“不重放”，但不满足“不截断在途 native send”，二者不能混同。
+
+运行中进程确认支持 drain 后，owner 的发布顺序为：
+
+1. 保持同一 profile/config，检查 `status` 的绑定、`drainSupported` 和已有 blocked/unknown。
+   不切换账号、session、cwd，不执行 trust-history/resolve/unlock，不重建状态目录。
+2. 执行 `node src/cli.js stop --config profiles/assistant/config.json`。
+   这只提交 nonce 绑定的停止请求；命令返回 **不表示进程已退出**。
+3. 等当前 runner 日志 `BRIDGE_DRAINED`、进程实际退出且 run.lock 被正常释放。
+   用 `systemctl --user show weixin-cockpit-bridge -p MainPID -p ActiveState -p SubState -p ExecMainStatus`
+   和 `status` 只读核对。若在途请求自然失败/超时，保留 unknown/blocked 和错误退出，
+   不冒称 drained/accepted；不重发来“确认”。不清锁、不发送 SIGKILL、不设置额外强停 deadline。
+4. 原 service 模板仍有 `TimeoutStopSec=45`：**不要在 runner 仍运行时使用 systemctl stop/restart
+   来等待 drain**，否则 systemd 可能截断较长请求。只在进程已经退出后停用该 unit 的待重启状态，
+   再由 owner 安装已验证的新代码；本实现没有自动修改用户 unit。
+5. 保留原 profile/config/credentials/SQLite/WAL/inbox/outbox/once 标记和绑定，启动同一个用户服务。
+   `accepted` 不重发，已上传但未发送的原件复用，尚未开始的 pending 按正常路径继续，
+   unknown 仍阻断等待明确处理。不要并行启动第二个 runner。
+
+此机制不等待模型全部完成或清空所有待办；它排空**已开始的连接器操作**并保留未开始的持久工作。
+只读观察故障也走同一排空路径，不会为了退出而切断另一个循环里的 native send。
+隔离测试覆盖真实 CLI stop/SIGTERM、重复 SIGTERM、在途 IMAGE 发送、CDN 上传、prompt、工具事件，
+以及停机期间自然超时保留 unknown；测试不接触生产服务。
 
 ## 原生排队与会话回复镜像（当前 `session` 模式）
 
@@ -223,8 +298,9 @@ client ID 和实际发送分片内容一起保存到原 job，完成后不随 ou
 明确标记中间省略及省略长度，不拆 UTF-16 代理对、不概括改写。`partial_text` 的索引和校验值仍保留在
 后台；prompt 只提示选区未核实，并提供微信给出的起止片段。本地消息正文只标为上下文，
 不冒充已恢复全文或精确选区。
-引用图片/文件/视频只携带已知类型、文件名或已发布图片路径，明确说明未读取媒体内容；
-不下载引用媒体，不转发密钥、CDN 私密地址或未知附件。普通新入站媒体仍维持原来的未支持提示。
+引用图片/文件/视频保留类型、文件名或已发布路径。精确本地 ID 对应的原件若已保存，
+附上其受管引用；不重新下载微信引用中的 CDN 地址，不转发密钥或未知附件。
+原件已传输不等于模型理解媒体，缺失/歧义仍明确提示，不能从缩略图或文字摘要猜测。
 
 引用和新正文一起进入原有 inbox/cursor 事务、重启恢复及 Cockpit 原生 enqueue；引用变化参与重复
 消息检测。已受理 prompt 不重发，unknown 仍停住核对。诊断开关、唯一绑定、SSE 唤醒/HTTP 完整正文
@@ -241,13 +317,17 @@ client ID 和实际发送分片内容一起保存到原 job，完成后不随 ou
 subagent 卡片。使用的 `session/history` 来自原生持久化事件日志，流中的 start/delta 不在其中；
 非空 assistant 正文来自完整 `assistant.message`，不必等 turn/session idle、后续队列清空或
 整段历史两次相同。完整消息即使带工具调用，也只发送其中可见正文，不发送工具字段。
-结构化附件按 Web 的正文后附件顺序处理；仅已发布 PNG/JPEG 可原生上传，其它附件明确给下载入口或降级提示。
+结构化 `parts` 按原顺序处理；没有 parts 时按正文、attachments、旧 attachment 处理，
+重复的旧附件引用不重复发送。已发布原件走原生 IMAGE/VIDEO/FILE，模型理解能力与传输能力分开。
 
 每 tick 最多提交一个入站请求并推进一步出站，持续输入不会饿死已完成回复。每条回复的图文
 outbox 按序发送，后面的 assistant 消息不越过前面的回复；每片发送前仍核对同一 session/cwd、
 消息 ID 和冻结正文/附件，工具状态及 thought 更新不改变交付指纹。历史游标只越过已处理输出，
 不等待仍在原生队列中的其它输入。输入 job 的 `done` 仅表示已在原生用户历史看到该输入，
 不是模型完成；模型回复由独立的 `session-output` job 记录。重启不重发 accepted，unknown 不自动重试。
+旧 version=2 检查点/输出记录始终按原“正文 + legacy attachment”指纹核对，后端重放旧 marker
+补出的 parts/attachments 不改变它们，不补发媒体也不重建原 outbox。新输出使用 version=3，
+冻结有序 parts/attachments，防止已排队的媒体被静默替换。
 
 `session` 模式通过现有认证的 Cockpit `/events` SSE 唤醒，约 500 ms 合并密集通知，再用上述
 HTTP 历史确认完整消息；绝不直接转发 SSE 中的增量正文。通知停止后约 1 秒再唤醒一次，覆盖
@@ -283,9 +363,9 @@ HTTP 历史确认完整消息；绝不直接转发 SSE 中的增量正文。通�
 | --- | --- | --- |
 | 扫码、验证码、登录身份 | 二维码及确认状态接口 | 已接入；过期/阻断明确处理 |
 | 私信文本、长轮询、增量游标 | TEXT、getupdates、sendmessage | 已接入；只允许当前唯一账号和 peer |
-| 原生图片收发 | IMAGE、加密 CDN 上传/下载 | 出站 PNG/JPEG 已实现；入站未接入 |
-| 原生文件收发 | FILE、文件上传/下载 | 未接入；已发布文件的 Markdown 链接转为 HTTPS 文本 |
-| 原生视频收发 | VIDEO、视频上传/下载 | 未接入 |
+| 原生图片收发 | IMAGE、加密 CDN 上传/下载 | PNG/JPEG 双向传输；每图 4 MiB、边长 8192 |
+| 原生文件收发 | FILE、文件上传/下载 | 双向原件；含 SVG；每文件 25 MiB，不承诺微信预览 |
+| 原生视频收发 | VIDEO、视频上传/下载 | 按字节识别 MP4/MOV；每视频 25 MiB，原生 VIDEO |
 | 入站语音与已有转写 | VOICE，可使用 voice_item.text；否则下载 SILK 并尝试转 WAV | 未接入；没有证据表明存在独立微信转写 API |
 | 出站语音气泡 | 有 VOICE 类型，但公开发送路由只覆盖图片、视频、附件 | 未接入；发送音频附件不等于语音气泡 |
 | 正在输入/响应中 | getconfig 的 typing_ticket + sendtyping，status 1 开始、2 取消 | 已实现；使用 Cockpit 原生执行状态，不以“队列里有消息”推断正在执行 |
@@ -413,8 +493,34 @@ Cockpit 原生 Stop 会清等待队列，不能当作 connector 的停止方式�
 转发恶意文本的 prompt injection；专用 session 不是 OS 沙箱。
 
 非授权用户/其它 bot/群一律拒绝且记录原因，不向其发“鉴权成功”或透露 Web 链接。
-已授权私信非文本、空白或混合媒体消息只收到“不支持”提示，**不下载/解析媒体，不调用 /upload**。
-公开 `/uploads` 链接与私有 session 的暴露范围不同，未来媒体必须单独授权，不默认发布微信私人附件。
+已授权私信可保存图片、视频、文件；未知项目（例如语音）整条不提交模型并明确提示。
+入站原件通过受管上传产生 `/uploads` 引用，其可见性不同于私有 session：
+部署此扩展代表明确授权该唯一绑定的入站媒体进入此存储，不改公共代理/认证规则。
+
+### 入站受管媒体
+
+只有通过 account/peer/USER/FINISH/非群检查且已持久写入 inbox 的项目才会下载。
+固定 HTTPS `novac2c.cdn.weixin.qq.com/c2c/download`，不跟随跳转，不允许任意地址、
+路径穿越或编码路径。AES-128-ECB/PKCS7 支持 media.aes_key 的 raw16/base64 和
+hex32/base64 两种形式；image_item.aeskey 的 hex16 优先。协议允许的无密钥 IMAGE
+按明文下载，FILE/VIDEO 缺密钥报错。
+
+图片最多 4 MiB，视频/文件最多 25 MiB。校验可用的原件长度、视频密文长度、MD5、
+后端 SHA-256 与字节签名；PNG 还验证块完整性/CRC。坏密钥、坏数据、超限或未支持的视频/
+图片编码明确失败，不悄悄只提交说明文字。普通文件不因无法预览而拒绝传输。
+只缓冲最多 4 MiB 的 JPEG/PNG 校验数据，视频和普通文件下载、解密、上传均使用流。
+私有 `media-work` 中的原件/密文在完成或失败后清除；崩溃遗留由下一次持锁 run 清理。
+
+通过配置的 loopback 后端 `POST /upload`（binary application/octet-stream）保存，
+传入 source=weixin、sessionId 和稳定的“微信消息 ID + item index”sourceId。
+原件存储成功后先单独持久化 `retainedMedia`，再执行原生 enqueue；丢失上传回执可用同一身份
+安全恢复存储，但绝不因此重放 unknown prompt/send。文本逐项以换行原样连接，附件按原媒体顺序
+放入 `attachments`；交错的图文位置不伪造成模型已阅读顺序。提交正文和移除原生文件 marker 后的
+精确可见正文分别保存，以免纯媒体或尾部空白造成错误的“未观察到 prompt”。
+每个新入站项目保存成功时，原有下载描述中的 CDN 参数/解密密钥即从该项目移除，只保留项目类型、
+位置、不可逆去重摘要和 Cockpit 受管引用/大小/SHA-256；未保存项目仍保留恢复所需描述。
+不扫描或重写旧历史 inbox/outbox/context，不改变已有 24 小时诊断策略。
+这里的“原件”是微信协议实际交付的字节，不承诺恢复手机上传前的未压缩文件。
 
 ### 助理回复中的图片与文件
 
@@ -423,25 +529,27 @@ Cockpit 原生 Stop 会清等待队列，不能当作 connector 的停止方式�
 多图按出现次序发送；Web 历史中的原始 Markdown 不改写。支持行内、引用式/简写引用图片，
 代码块（围栏或缩进）和行内代码仅作文本，不触发取图。
 
-自动原生发送只接受已经发布到 Cockpit 的 PNG/JPEG，来源为安全 `/uploads/<文件名>` 或当前
-`webUrl` 下对应的完整链接；每图最多 4 MiB、尺寸不超过 8192×8192。连接器从配置的 API origin
-取同一原文件，不需要手机绕过登录，也不扫描 `.md` 文件、本地目录或抓取外部图片站点。
+自动原生发送只接受已经发布到 Cockpit 的资源，来源为安全 `/uploads/<文件名>` 或当前
+`webUrl` 下对应的完整链接。先通过 loopback `files/get` 取得权威元数据，再流式读取原件并验证
+长度/可用哈希；不使用后端 path，不扫描 `.md` 文件、本地目录或抓取外部媒体站点。
+PNG/JPEG 按实际字节走 IMAGE（每图 4 MiB、尺寸不超过 8192×8192），MP4/MOV 走 VIDEO，
+其余原件走 FILE（每件 25 MiB）。不凭文件扩展名猜 MIME，也不改变后端全局上传上限。
 产出文件的 owner 应先通过 `cockpit_upload_file` 发布，再把图片 Markdown 放入最终回复；
 阿来保留这份 Markdown，Web 显示图片，微信走原生图片消息。
 
-SVG/GIF/WebP 等尚未接入的图片格式、普通 `[文件](...)` 引用及裸上传路径，保留完整 HTTPS
-原文件链接和标签，不冒称已变成原生媒体。视频/文件气泡仍未接入。普通 HTTPS 链接仅保留入口。
+SVG/GIF/WebP 等非 JPEG/PNG 原件以 FILE 发送，普通 `[文件](/uploads/...)` 也触发原生传输，
+不是仅发送链接。裸路径不作为显式发布指令；普通外部 HTTPS 链接仅保留入口。
 本地路径、data/file/sandbox、嵌套路径、编码路径、带查询参数的上传引用等不支持格式明确提示去
 Cockpit 网页查看，不把它们误包装成可下载文件。文件名仅接受单个 ASCII 安全 basename。
 
-自动原生图片不附加重复的图片下载链接；需要保真补充时，可在回复中另放 `[下载原图](...)`。
+自动原生媒体不附加重复下载链接；同一正文中再次显式引用原件属于另一次发送意图。
 连接器不重采样或压缩原图片，但不保证微信客户端的保存行为。下载链接如有登录网关，手机仍需
 正常登录；微信内置浏览器不支持登录时，用手机
 浏览器打开。连接器不旁路登录、不改访问控制，也不承诺所有文件类型都能在微信内直接预览。
 HTTPS 链接作为整体分片，不从中间截断；单个链接超过可用分片长度时明确停止，而非发损坏链接。
-每个文字分片/图片引用先持久保存到同一个有序 outbox，回复总段数受 `maxReplyParts` 限制。
-图片上传结果保存在私有状态中，重启可复用已上传结果，不重复已接受的文字或图片；
-原始 Cockpit 回复仍用于证据关联，上传前和图片发送前再次核对。上传/发送结果未知时停止后续段，
+每个文字分片/媒体引用先持久保存到同一个有序 outbox，回复总段数受 `maxReplyParts` 限制。
+媒体上传结果保存在私有状态中，重启可复用已上传结果，不重复已接受的文字或媒体；
+原始 Cockpit 回复仍用于证据关联，上传前和媒体发送前再次核对。上传/发送结果未知时停止后续段，
 不能以发下载链接或重传图片掩盖不确定状态；上传阶段失败不能通过 `resolve sent` 假装已送达。
 只读下载临时失败可退避重试，已发生的 upload/send mutation 不自动重试。
 
@@ -469,14 +577,14 @@ accepted/unknown 都不会因重跑命令再发送；原普通 job、once 标记
 中断或失败显示 `IMAGE_OUTCOME_UNKNOWN`，需核对该私有记录的状态和用户实际收件，不能删记录盲重试。
 这是保留的显式单图命令；普通助理回复中的合规 Markdown 图片已自动走有序 outbox 原生发送，
 不受这个单图命令按路径防重记录影响。同一图片被新请求再次引用是新发送意图，不是重放旧任务。
-仍不会读取未发布的本地图片、上传任意 URL、将 SVG 当 PNG 或启用入站媒体处理。
+此单图命令仍不会读取未发布的本地图片、上传任意 URL 或将 SVG 当 PNG；入站媒体由常规 inbox 处理。
 
 已实际完成 Cockpit Logo PNG（512×512、9533 字节）的原生发送，用户确认在微信看到图片并能保存；
 此前完整 HTTPS 原文件链接也已由用户确认打开并保存。两次是不同交付形式，没有重放未知发送。
 
 中文按 UTF-8 字节、完整 code point 分片，默认每片最多 1800 字节、最多32片，超出不截断而是报错；
 这只是保守客户端策略，**不是微信官方上限或发送配额保证**。没有逐 token 刷屏、群聊、原生语音气泡、
-主动广播、任意文件导出或其它身份自动路由。只支持当前明确的 USER/FINISH 文本 schema，
+主动广播、任意文件导出或其它身份自动路由。只支持当前明确的 USER/FINISH 文本/媒体 schema，
 遇到未知/未完成消息状态保守停止，真实联调再核对，不假设 optional 字段随便缺失也能工作。
 实测 `getupdates` 成功可省略 `ret`；仅该只读接口允许省略，仍要求消息数组和字符串游标，
 并拒绝非零 `ret`/`errcode`。出站成功判定不因此放宽。

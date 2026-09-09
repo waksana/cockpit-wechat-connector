@@ -21,9 +21,11 @@ function itemText(item) {
   if (item.body) parts.push(excerpt(item.body));
   if (item.transcript) parts.push(`语音转写：\n${excerpt(item.transcript)}`);
   const media = { image: '图片', voice: '语音', file: '文件', video: '视频' }[item.type];
-  if (media) parts.push(`> （${media}内容未读取）`);
+  if (media) parts.push(item.attachment
+    ? `> （${media}原件已保留并附上；传输成功不代表模型已理解内容）`
+    : `> （${media}内容未读取）`);
   if (item.fileName) parts.push(`文件名：\n${excerpt(item.fileName)}`);
-  if (item.publishedPath) parts.push(`已发布图片路径：\n${quotedLines(item.publishedPath)}`);
+  if (item.publishedPath) parts.push(`已发布媒体路径：\n${quotedLines(item.publishedPath)}`);
   return parts.join('\n\n');
 }
 

@@ -1,16 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { assertBinding } from './config.js';
 import { correlate, quiescent, historyCheckpoint } from './cockpit.js';
 import { BridgeError, errorCode, requireThat, retryableRead, sessionLink, sleep } from './common.js';
 import { normalizeBatch } from './weixin.js';
 import { replyParts } from './reply.js';
-import { preparePublishedImage, uploadPreparedImage } from './image.js';
-import { inputPrompt, recordDelivery } from './quote.js';
+import { cleanMediaScratch, preparePublishedMedia, saveInboundMedia, uploadPreparedMedia } from './media.js';
+import { inputPrompt, recordDelivery, retainedQuoteAttachments } from './quote.js';
 
 const terminal = new Set(['done', 'abandoned', 'rejected']);
+const mediaPart = part => part.kind === 'image' || part.kind === 'media';
+const replyCandidate = (message, version = 3) => JSON.stringify([message.id, message.content,
+  ...(version === 3 && (message.attachment || message.attachments || message.parts)
+    ? [message.attachment ?? null, message.attachments ?? null, message.parts ?? null] : [])]);
 
-export function createOutbox(content, config, attachment) {
-  return replyParts(content, config, attachment).map(part => ({
+export function createOutbox(content, config, attachment, message) {
+  return replyParts(content, config, attachment, message).map(part => ({
     ...part, clientId: `wxc-${randomUUID()}`, status: 'pending',
   }));
 }
@@ -46,7 +50,7 @@ export class Bridge {
     requireThat(result.userMessageId, 'PROMPT_MARKER_DISAPPEARED');
     if (job.outboxPurpose === 'final') {
       requireThat(!result.failure && !result.choice && result.reply
-        && JSON.stringify([result.reply.id, result.reply.content]) === job.candidate, 'FINAL_EVIDENCE_CHANGED');
+        && replyCandidate(result.reply, job.candidateVersion ?? 2) === job.candidate, 'FINAL_EVIDENCE_CHANGED');
     }
     return messages;
   }
@@ -60,8 +64,8 @@ export class Bridge {
   async observeEvents() {}
   wakeWork() {}
   async waitForWork(signal) { await sleep(this.config.limits.statusIntervalMs, signal); }
-  outbox(job, content, purpose) {
-    job.outbox = createOutbox(content, this.config);
+  outbox(job, content, purpose, message) {
+    job.outbox = createOutbox(content, this.config, message?.attachment, message);
     job.outboxPurpose = purpose; job.status = 'replying';
     this.store.save(job);
   }
@@ -78,15 +82,43 @@ export class Bridge {
     return result.longpolling_timeout_ms ?? timeoutMs;
   }
   async step(signal) {
+    if (this.draining) return;
     const job = this.store.jobs().find(item => !terminal.has(item.status));
     if (!job) return;
     return this.processJob(job, signal);
   }
+  async prepareInput(job, signal) {
+    if (this.draining) return false;
+    if (job.media?.length) job.mediaFingerprint ??= createHash('sha256').update(JSON.stringify(job.media)).digest('hex');
+    for (const entry of job.media ?? []) {
+      if (this.draining) return false;
+      if (!job.retainedMedia?.[entry.index]) {
+        const attachment = await saveInboundMedia(this.config, this.weixin, this.cockpit, job, entry, signal);
+        job.retainedMedia ??= {};
+        job.retainedMedia[entry.index] = attachment;
+      }
+      entry.type ??= entry.item?.type;
+      delete entry.item;
+      // Storage completion is independent of prompt acceptance. Only this upload identity can be retried.
+      // Keep the immutable digest for duplicate checks, not permanent CDN keys/URLs.
+      this.store.save(job);
+    }
+    job.attachments = [...Object.values(job.retainedMedia ?? {}), ...retainedQuoteAttachments(job, this.store, this.config)]
+      .filter((attachment, index, all) => all.findIndex(item => item.url === attachment.url) === index)
+      .map(({ kind, name, url, size, mime }) => ({ kind, name, url, size, mime }));
+    job.prompt = inputPrompt(job, this.store, this.config);
+    // The native fold removes appended file markers and trims the remaining visible body.
+    // Keep the submitted text unchanged (including the user's trailing whitespace).
+    job.promptVisible = job.attachments.length ? job.prompt.trim() : job.prompt;
+    this.store.save(job);
+    return !this.draining;
+  }
   async processJob(job, signal) {
+    if (this.draining) return;
     if (job.status === 'blocked') throw new BridgeError(job.reason ?? 'JOB_BLOCKED');
     if (job.status === 'queued') {
       if (job.kind === 'unsupported') {
-        this.outbox(job, '此连接器首版只支持私信纯文本；图片、文件、语音、视频及混合消息未转发，也未下载。', 'unsupported');
+        this.outbox(job, '此消息含不支持的项目（例如语音）；未向模型转发，也未下载。支持文本、JPEG/PNG 图片、MP4/MOV 视频和普通文件。', 'unsupported');
         return;
       }
       const first = await this.cockpit.meta(signal);
@@ -107,10 +139,11 @@ export class Bridge {
       const second = await this.cockpit.meta(signal);
       if (!quiescent(second)) return;
       job.baseline = checkpoint.id;
-      job.prompt = inputPrompt(job, this.store, this.config);
+      if (!await this.prepareInput(job, signal)) return;
+      if (this.draining) return;
       job.status = 'prompting'; job.startedAt = Date.now();
       this.store.save(job);
-      try { await this.cockpit.prompt(job.prompt, signal); }
+      try { await this.cockpit.prompt(job.prompt, signal, job.attachments); }
       catch (error) {
         job.lastError = errorCode(error);
         this.block(job, 'PROMPT_OUTCOME_UNKNOWN');
@@ -138,13 +171,14 @@ export class Bridge {
           return;
         }
       } else if (result.reply) {
-        const fingerprint = JSON.stringify([result.reply.id, result.reply.content]);
+        const fingerprint = replyCandidate(result.reply);
         if (job.candidate === fingerprint) {
           job.replyMessageId = result.reply.id;
-          this.outbox(job, result.reply.content, 'final');
+          this.outbox(job, result.reply.content, 'final', result.reply);
           return;
         }
         job.candidate = fingerprint;
+        job.candidateVersion = 3;
         this.store.save(job);
       } else if (job.candidate) {
         delete job.candidate; this.store.save(job);
@@ -180,13 +214,17 @@ export class Bridge {
           this.block(job, errorCode(error));
         }
       }
-      if (part.kind === 'image' && !part.imageItem) {
-        const prepared = await preparePublishedImage(this.config, part.uploadPath, this.weixin.fetchImpl, signal);
-        // A read may have taken time; check the unchanged answer again before any upload mutation.
-        if (this.needsEvidence(job)) await this.evidence(job, signal);
-        part.status = 'sending'; this.store.save(job);
+      if (this.draining) return;
+      if (mediaPart(part) && !part.imageItem) {
+        const prepared = await preparePublishedMedia(this.config, this.cockpit, part.uploadPath, signal);
         try {
-          part.imageItem = await uploadPreparedImage(this.config, this.weixin, job.peer, prepared, stage => {
+          // A read may have taken time; recheck before any upload mutation.
+          if (this.needsEvidence(job)) await this.evidence(job, signal);
+          if (this.draining) return;
+          part.nativeKind = prepared.nativeKind;
+          part.attachment = prepared.attachment;
+          part.status = 'sending'; this.store.save(job);
+          part.imageItem = await uploadPreparedMedia(this.config, this.weixin, job.peer, prepared, stage => {
             part.imageStage = stage;
             this.store.save(job);
           }, signal);
@@ -194,17 +232,19 @@ export class Bridge {
           part.status = 'pending';
           this.store.save(job);
         } catch (error) {
+          if (part.status === 'pending') throw error;
           part.status = 'unknown'; job.lastError = errorCode(error);
           this.block(job, 'WEIXIN_OUTCOME_UNKNOWN');
-        }
+        } finally { await prepared.remove(); }
         return;
       }
+      if (this.draining) return;
       part.status = 'sending';
-      if (part.kind === 'image') part.imageStage = 'sending_image';
+      if (mediaPart(part)) part.imageStage = 'sending_image';
       this.store.save(job);
       try {
         let receipt;
-        if (part.kind === 'image') {
+        if (mediaPart(part)) {
           receipt = await this.weixin.sendItems(job.peer, job.contextToken, [part.imageItem], part.clientId, signal,
             { runId: job.runId });
         } else receipt = await this.weixin.send(job.peer, job.contextToken, part.value, part.clientId, signal,
@@ -221,7 +261,9 @@ export class Bridge {
     this.block(job, 'UNEXPECTED_JOB_STATE');
   }
   async run(signal, { once = false } = {}) {
+    if (signal.aborted) return;
     this.bind();
+    cleanMediaScratch(this.config);
     this.store.recover();
     const blocked = this.store.jobs().find(job => job.status === 'blocked');
     requireThat(!blocked, blocked?.reason ?? 'JOB_BLOCKED');
@@ -234,22 +276,40 @@ export class Bridge {
         return;
       }
     }
-    await this.cockpit.capabilities(signal);
-    await this.cockpit.meta(signal);
-    await this.establishCheckpoint(signal);
+    try {
+      await this.cockpit.capabilities(signal);
+      await this.cockpit.meta(signal);
+      await this.establishCheckpoint(signal);
+    } catch (error) {
+      if (signal.aborted && (errorCode(error) === 'STOPPED' || error.name === 'AbortError')) return;
+      throw error;
+    }
     const controller = new AbortController();
     const linked = AbortSignal.any([signal, controller.signal]);
+    // Stop cancels polling/waits, never the signal of an already-started mutation.
+    // Each HTTP operation retains its own existing timeout and durable unknown fence.
+    const operationSignal = new AbortController().signal;
+    this.draining = false;
+    const drain = () => {
+      if (!this.draining) this.log('BRIDGE_DRAIN_REQUESTED');
+      this.draining = true;
+      controller.abort();
+    };
+    signal.addEventListener('abort', drain, { once: true });
+    if (signal.aborted) drain();
     let failure;
-    const guarded = async action => {
+    const guarded = async (action, readOnly = false) => {
       try { await action(); }
       catch (error) {
-        if (!linked.aborted) failure ??= error;
-        controller.abort();
+        const stoppedRead = readOnly && linked.aborted
+          && (errorCode(error) === 'STOPPED' || error.name === 'AbortError' || error === linked.reason);
+        if (!stoppedRead) failure ??= error;
+        drain();
       }
     };
-    await Promise.all([
-      guarded(() => this.observeStatus(linked)),
-      guarded(() => this.observeEvents(linked)),
+    try { await Promise.all([
+      guarded(() => this.observeStatus(operationSignal, linked)),
+      guarded(() => this.observeEvents(linked), true),
       guarded(async () => {
         let failures = 0;
         let timeout = 35000;
@@ -261,7 +321,7 @@ export class Bridge {
           }
           await sleep(failures ? Math.min(30000, 1000 * 2 ** (failures - 1)) : 100, linked);
         }
-      }),
+      }, true),
       guarded(async () => {
         let failures = 0;
         while (!linked.aborted) {
@@ -270,19 +330,20 @@ export class Bridge {
               const selected = this.store.jobs().find(job => !terminal.has(job.status));
               if (selected) this.store.set('onceJobId', selected.id);
             }
-            await this.step(linked);
+            await this.step(operationSignal);
             failures = 0;
+            if (this.draining) return;
             if (once) {
               const selected = this.store.job(this.store.get('onceJobId') ?? '');
               if (selected && terminal.has(selected.status)) {
                 this.log('ONCE_FINISHED');
-                controller.abort();
+                drain();
                 return;
               }
             }
           }
           catch (error) {
-            if (linked.aborted) throw error;
+            if (this.draining) throw error;
             if (!retryableRead(errorCode(error))) {
               const job = this.store.jobs().find(item => !terminal.has(item.status));
               if (job && job.status !== 'blocked') this.block(job, errorCode(error));
@@ -292,12 +353,17 @@ export class Bridge {
             if (++failures >= 5) throw error;
             this.log(`READ_RETRY ${errorCode(error)} ${failures}/5`);
           }
-          if (failures) await sleep(this.config.limits.statusIntervalMs, linked);
-          else await this.waitForWork(linked);
+          try {
+            if (failures) await sleep(this.config.limits.statusIntervalMs, linked);
+            else await this.waitForWork(linked);
+          } catch (error) {
+            if (!linked.aborted) throw error;
+          }
         }
       }),
-    ]);
+    ]); } finally { signal.removeEventListener('abort', drain); }
     if (failure) throw failure;
+    this.log('BRIDGE_DRAINED');
   }
 }
 
@@ -319,7 +385,7 @@ export function resolveJob(store, id, action) {
   } else if (action === 'sent') {
     const part = job.outbox?.find(item => item.status === 'unknown');
     requireThat(part && job.reason === 'WEIXIN_OUTCOME_UNKNOWN', 'UNKNOWN_REPLY_REQUIRED');
-    requireThat(part.kind !== 'image' || part.imageStage === 'sending_image', 'IMAGE_NOT_SENT');
+    requireThat(!mediaPart(part) || part.imageStage === 'sending_image', 'IMAGE_NOT_SENT');
     part.status = 'accepted'; job.status = 'replying';
   } else throw new BridgeError('UNKNOWN_RESOLUTION');
   job.resolution = action;

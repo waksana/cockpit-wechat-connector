@@ -26,7 +26,8 @@ export function imageUploadUrl(response, filekey) {
   let url;
   try { url = new URL(value); } catch { throw new BridgeError('WEIXIN_CDN_HOST_REFUSED'); }
   requireThat(url.origin === cdnOrigin && url.pathname === '/c2c/upload'
-    && !url.username && !url.password && !url.hash && !/[\s\\]/u.test(value), 'WEIXIN_CDN_HOST_REFUSED');
+    && !url.username && !url.password && !url.hash && !/[\s\\]/u.test(value)
+    && value.split('?')[0] === `${cdnOrigin}/c2c/upload`, 'WEIXIN_CDN_HOST_REFUSED');
   return url;
 }
 
@@ -47,7 +48,7 @@ export function publishedImagePath(target, webUrl) {
   return /^\/uploads\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,190}\.(?:png|jpe?g)$/iu.test(value) ? value : null;
 }
 
-function dimensions(bytes, png) {
+export function dimensions(bytes, png) {
   if (png) {
     requireThat(bytes.length >= 33 && bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
       && bytes.toString('ascii', 12, 16) === 'IHDR', 'INVALID_PNG');

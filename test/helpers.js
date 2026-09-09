@@ -8,6 +8,9 @@ import { Store } from '../src/storage.js';
 import { WeixinClient } from '../src/weixin.js';
 import { CockpitClient } from '../src/cockpit.js';
 import { Bridge } from '../src/bridge.js';
+import { createHash } from 'node:crypto';
+
+export const testPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
 
 export const credentials = {
   account: 'bot-test@im.bot', peer: 'peer-test@im.wechat',
@@ -27,19 +30,45 @@ export async function fixture(t, options = {}) {
   const prompts = [];
   const logs = [];
   const typing = [];
+  const heldSends = [];
+  const heldPrompts = [];
   const streams = new Set();
   const state = {
     messages: [], batch: [incoming()], cursor: 'cursor-1', sendFault: null, promptFault: null, pollFault: null,
     status: 'idle', loaded: true, ask: null, planRequest: null, elicitation: null, queue: [], ...options,
   };
+  const uploads = new Map();
+  const managed = url => {
+    const bytes = state.managedFiles?.[url] ?? (/\.png$/iu.test(url) ? testPng
+      : /\.svg$/iu.test(url) ? Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>') : Buffer.from('%PDF-1.7'));
+    return { bytes, file: { kind: /\.png$/iu.test(url) ? 'image' : 'file', name: url.split('/').at(-1), url,
+      size: bytes.length, mime: /\.png$/iu.test(url) ? 'image/png' : 'application/octet-stream',
+      sha256: createHash('sha256').update(bytes).digest('hex') } };
+  };
   const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const data = body ? JSON.parse(body) : {};
-    requests.push({ url: req.url, data, headers: req.headers, method: req.method });
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const binary = req.url.startsWith('/upload?');
+    const data = binary ? null : body.length ? JSON.parse(body.toString()) : {};
+    requests.push({ url: req.url, data, headers: req.headers, method: req.method, ...(binary ? { bytes: body } : {}) });
     const reply = (value, status = 200) => {
       res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value));
     };
+    if (binary) {
+      const query = new URL(req.url, 'http://mock').searchParams;
+      const identity = JSON.stringify(['source', 'sessionId', 'sourceId'].map(key => query.get(key)));
+      let file = uploads.get(identity);
+      if (!file) {
+        const url = `/uploads/uploaded-${uploads.size}.bin`;
+        file = { kind: query.get('mime').startsWith('image/') ? 'image' : 'file', name: query.get('name'), url,
+          size: body.length, mime: query.get('mime'), sha256: createHash('sha256').update(body).digest('hex') };
+        uploads.set(identity, file);
+        state.managedFiles ??= {}; state.managedFiles[url] = body;
+      }
+      if (state.uploadDisconnectOnce) { state.uploadDisconnectOnce = false; return res.destroy(); }
+      return reply(file);
+    }
     if (req.url === '/events' && state.eventsEnabled) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: {"type":"snapshot","sessions":[]}\n\n');
@@ -73,16 +102,26 @@ export async function fixture(t, options = {}) {
       const selected = messages.slice(-200);
       return reply({ sessionId: 'test-session', messages: selected, hasMore: messages.length > 200 });
     }
+    if (req.url === '/intent/files/get') return reply(managed(data.url).file);
+    if (req.url.startsWith('/uploads/')) {
+      const resource = managed(req.url);
+      res.writeHead(200, { 'Content-Type': resource.file.mime });
+      return res.end(resource.bytes);
+    }
     if (req.url === '/intent/prompt') {
       prompts.push(data);
       if (state.nativeQueue && state.status === 'running') {
         state.queue.push({ id: `queued-${prompts.length}`, text: data.text });
         return reply({ ok: true, queued: true });
       }
-      if (!state.noMarker) state.messages.push({ id: `u${prompts.length}`, role: 'user', content: data.text, timestamp: 10 });
+      if (!state.noMarker) state.messages.push({ id: `u${prompts.length}`, role: 'user',
+        content: data.attachments?.length ? data.text.trim() : data.text, timestamp: 10 });
       state.status = state.earlyIdle ? 'idle' : 'running';
       if (state.promptFault === 'disconnect') return res.destroy();
-      if (state.promptFault === 'hold') return;
+      if (state.promptFault === 'hold') {
+        heldPrompts.push({ response: res, release: () => reply({ ok: true, queued: false }) });
+        return;
+      }
       if (state.promptFault === 'schema') return reply({ requestId: 'NONEXISTENT_CONTRACT' });
       return reply({ ok: true, queued: false });
     }
@@ -94,6 +133,7 @@ export async function fixture(t, options = {}) {
       if (!state.repeatBatch) state.batch = [];
       return reply({ ret: 0, msgs: batch, get_updates_buf: state.cursor, longpolling_timeout_ms: 1000 });
     }
+    if (req.url === '/weixin/ilink/bot/getuploadurl') return reply({ upload_param: 'FAKE_PARAM' });
     if (req.url === '/weixin/ilink/bot/sendmessage') {
       sent.push(data);
       if (typeof state.sendRaw === 'string') {
@@ -101,7 +141,10 @@ export async function fixture(t, options = {}) {
         return res.end(state.sendRaw);
       }
       if (state.sendFault === 'disconnect') return res.destroy();
-      if (state.sendFault === 'hold') return;
+      if (state.sendFault === 'hold') {
+        heldSends.push({ response: res, release: () => reply({ ret: 0 }) });
+        return;
+      }
       if (state.sendFault === 'schema') return reply({ ok: true });
       if (state.sendFault === 'reject') return reply({ ret: 99, errmsg: 'FAKE_SECRET_IN_ERROR' });
       return reply({ ret: 0 });
@@ -136,8 +179,12 @@ export async function fixture(t, options = {}) {
   };
   fs.writeFileSync(configFile, JSON.stringify(raw), { mode: 0o600 });
   const config = validateConfig(raw, configFile);
-  const fetchImpl = (input, init) => {
+  const fetchImpl = async (input, init) => {
     const url = new URL(input);
+    if (url.origin === 'https://novac2c.cdn.weixin.qq.com' && url.pathname === '/c2c/upload') {
+      if (init.body?.[Symbol.asyncIterator]) for await (const _chunk of init.body) { /* Consume the mock upload. */ }
+      return new Response(null, { headers: { 'x-encrypted-param': 'FAKE_DOWNLOAD' } });
+    }
     if (url.origin === credentials.baseUrl) return fetch(`http://127.0.0.1:${port}/weixin${url.pathname}${url.search}`, init);
     if (url.origin === raw.cockpit.apiUrl) return fetch(url, init);
     throw new Error('Test refuses any external network');
@@ -157,7 +204,8 @@ export async function fixture(t, options = {}) {
     fs.rmSync(dir, { recursive: true });
   });
   return {
-    dir, port, configFile, config, raw, requests, sent, prompts, logs, typing, state, store, weixin, cockpit, bridge,
+    dir, port, configFile, config, raw, requests, sent, prompts, logs, typing, state, store, weixin, cockpit, bridge, uploads,
+    heldSends, heldPrompts,
     streams,
     emit(event) { for (const stream of streams) stream.write(`data: ${JSON.stringify(event)}\n\n`); },
     closeStore() { store.close(); closed = true; },

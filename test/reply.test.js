@@ -11,10 +11,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const web = 'https://cockpit.example.test';
 const config = { cockpit: { webUrl: web }, limits: { textBytes: 1800, maxReplyParts: 32 } };
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
 const reply = '图片前的文字\n\n![Logo](/uploads/logo.png)\n\n图片后的文字';
 
-test('ordered reply parts split text around published PNG and JPEG while file links stay text', () => {
+test('ordered reply parts split around published images and ordinary files', () => {
   assert.deepEqual(replyParts(reply, config), [
     { kind: 'text', value: '图片前的文字\n\n' }, { kind: 'image', uploadPath: '/uploads/logo.png' },
     { kind: 'text', value: '\n\n图片后的文字' },
@@ -22,9 +22,8 @@ test('ordered reply parts split text around published PNG and JPEG while file li
   assert.deepEqual(replyParts(`![a](${web}/uploads/a.jpg)![b](/uploads/b.JPEG)`, config),
     [{ kind: 'image', uploadPath: '/uploads/a.jpg' }, { kind: 'image', uploadPath: '/uploads/b.JPEG' }]);
   const files = replyParts('[PDF](/uploads/file.pdf) [PNG原文件](/uploads/file.png)', config);
-  assert.equal(files.length, 1);
-  assert.equal(files[0].kind, 'text');
-  assert.ok(files[0].value.includes(`${web}/uploads/file.png`));
+  assert.deepEqual(files, [{ kind: 'media', uploadPath: '/uploads/file.pdf' },
+    { kind: 'media', uploadPath: '/uploads/file.png' }]);
 });
 
 test('reference images resolve before splitting and code examples are never uploaded', () => {
@@ -80,6 +79,7 @@ async function automaticFixture(t, options = {}) {
     }
     return original(input, init);
   };
+  f.cockpit.fetchImpl = f.weixin.fetchImpl;
   await f.bridge.receive(); await f.bridge.step();
   f.finish(options.reply ?? reply);
   await f.bridge.step(); await f.bridge.step();
@@ -212,7 +212,7 @@ test('transient image download failure resumes safely before upload without bloc
   t.after(() => controller.abort());
   const running = f.bridge.run(controller.signal);
   const deadline = Date.now() + 5000;
-  while (!f.logs.some(line => line.includes('IMAGE_DOWNLOAD_HTTP_503')) && Date.now() < deadline) await delay(10);
+  while (!f.logs.some(line => line.includes('MEDIA_DOWNLOAD_HTTP_503')) && Date.now() < deadline) await delay(10);
   assert.equal(f.store.jobs()[0].status, 'replying');
   assert.equal(f.store.jobs()[0].outbox[1].status, 'pending');
   assert.equal(f.calls.filter(call => call === '/ilink/bot/getuploadurl').length, 0);

@@ -57,7 +57,7 @@ test('reply chunking never cuts the original file URL and refuses an oversized U
     { code: 'LINK_TOO_LONG_FOR_REPLY_PART' });
 });
 
-test('real HTTP mocks deliver converted file links while preserving original history evidence and dedup', async t => {
+test('real HTTP mocks deliver native file links while preserving original history evidence and dedup', async t => {
   const f = await fixture(t, { repeatBatch: true });
   f.config.limits.textBytes = 256;
   await f.bridge.receive(); await f.bridge.step();
@@ -66,13 +66,11 @@ test('real HTTP mocks deliver converted file links while preserving original his
   await f.drain();
   assert.equal(f.store.jobs()[0].status, 'done');
   assert.equal(f.state.messages.at(-1).content, reply);
-  const messages = f.sent.map(row => row.msg.item_list[0].text_item.text);
-  assert.ok(messages.some(message => message.includes(`${f.config.cockpit.webUrl}${png}`)));
-  assert.ok(messages.join('').includes(`${f.config.cockpit.webUrl}/uploads/logo.svg`));
-  assert.ok(!messages.join('').includes('!['));
+  assert.deepEqual(f.sent.map(row => row.msg.item_list[0].type), [1, 2, 4]);
+  assert.equal(f.sent[2].msg.item_list[0].file_item.file_name, 'logo.svg');
   const count = f.sent.length;
   await f.bridge.receive(); await f.bridge.step();
   assert.equal(f.sent.length, count);
   assert.equal(f.prompts.length, 1);
-  assert.ok(f.requests.every(request => !request.url.startsWith('/uploads')));
+  assert.ok(f.requests.some(request => request.url === '/intent/files/get'));
 });

@@ -28,7 +28,7 @@ function options(argv) {
   return { command: positional[0] ?? 'help', rest: positional.slice(1), file, confirm, once };
 }
 
-const help = `Weixin <-> Cockpit text bridge (no OpenClaw dependency)
+const help = `Weixin <-> Cockpit text/media bridge (no OpenClaw dependency)
 node src/cli.js init
 node src/cli.js status
 node src/cli.js check
@@ -42,7 +42,8 @@ node src/cli.js resolve JOB_ID observe|sent|abandon --confirm
 node src/cli.js send-image /uploads/PUBLISHED_FILE.png --confirm
 All commands accept --config /absolute/config.json.
 login performs REAL Weixin authorization. run sends REAL messages when configured.
-stop only stops this bridge; it NEVER cancels Cockpit work.
+stop drains this bridge's in-flight sends; it NEVER cancels Cockpit work.
+stop refuses legacy runners without drain support; never force-stop them for deployment.
 Unknown mutations are never replayed. See README before resolving.`;
 
 export async function main(argv = process.argv.slice(2)) {
@@ -61,7 +62,11 @@ export async function main(argv = process.argv.slice(2)) {
   const config = loadConfig(file);
   privateDirectory(config.stateDir);
   const credentialFile = path.join(config.stateDir, 'credentials.json');
-  if (command === 'stop') { RunLock.requestStop(config.stateDir); console.log('Stop requested for bridge only.'); return; }
+  if (command === 'stop') {
+    RunLock.requestStop(config.stateDir, { requireDrain: true });
+    console.log('Drain requested; wait for runner exit and lock release. Cockpit work is unchanged.');
+    return;
+  }
   if (command === 'unlock') {
     requireThat(confirm, 'CONFIRM_REQUIRED'); RunLock.unlock(config.stateDir); console.log('Removed stale bridge lock.'); return;
   }
@@ -70,8 +75,8 @@ export async function main(argv = process.argv.slice(2)) {
   let timer;
   const abort = new AbortController();
   const onSignal = () => abort.abort();
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   try {
     if (command === 'status') {
       const credentials = readPrivate(credentialFile);
@@ -79,11 +84,13 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(JSON.stringify({
         configuredTarget: Boolean(config.cockpit.sessionId && config.cockpit.cwd),
         credentialsPresent: Boolean(credentials), runningPid: running?.pid ?? null,
+        drainSupported: running?.drainProtocol === 1,
+        drainRequested: Boolean(running && readPrivate(path.join(config.stateDir, 'stop.json'))?.nonce === running.nonce),
         ...store.summary(),
       }, null, 2));
       return;
     }
-    lock = new RunLock(config.stateDir);
+    lock = new RunLock(config.stateDir, { drain: command === 'run' });
     if (command === 'resolve') {
       requireThat(confirm, 'CONFIRM_REQUIRED');
       store.recover();

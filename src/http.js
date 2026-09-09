@@ -35,7 +35,7 @@ function responseShape(value) {
   return shape;
 }
 
-export async function requestJson(url, { method = 'POST', body, headers = {}, timeoutMs = 15000,
+export async function requestJson(url, { method = 'POST', body, rawBody, headers = {}, timeoutMs = 15000,
   signal, fetchImpl = fetch, preserveMessageIds = false, onResponseShape, onTraffic,
   allowEmptyControlResponse = false } = {}) {
   const timeout = AbortSignal.timeout(timeoutMs);
@@ -45,11 +45,12 @@ export async function requestJson(url, { method = 'POST', body, headers = {}, ti
   let responseBody = null;
   let capture = 'no-response';
   let outcome = 'pending';
-  const requestBody = body === undefined ? undefined : JSON.stringify(body);
+  const requestBody = rawBody ?? (body === undefined ? undefined : JSON.stringify(body));
   onTraffic?.({ phase: 'request', url: String(url), method, headers, body: requestBody });
   try {
     response = await fetchImpl(url, { method, headers, redirect: 'manual', signal: combined,
-      ...(requestBody === undefined ? {} : { body: requestBody }) });
+      ...(requestBody === undefined ? {} : { body: requestBody }),
+      ...(rawBody === undefined ? {} : { duplex: 'half' }) });
     shape.httpStatus = response.status;
     capture = 'unread';
     if (onResponseShape) {

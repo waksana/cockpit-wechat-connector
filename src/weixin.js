@@ -1,6 +1,6 @@
 // Protocol request construction adapted from Tencent openclaw-weixin 2.4.8 (MIT).
 // Copyright (C) 2026 Tencent. See THIRD_PARTY_NOTICES.md and LICENSE.tencent.
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { BridgeError, object, requireThat, sleep, text } from './common.js';
 import { DEFAULT_ORIGIN, validateApiOrigin } from './config.js';
@@ -175,13 +175,18 @@ export function normalizeBatch(messages, config) {
     requireThat(message.message_state === 2, 'INCOMPLETE_MESSAGE');
     requireThat(text(message.context_token), 'CONTEXT_TOKEN_REQUIRED');
     requireThat(Array.isArray(message.item_list) && message.item_list.length <= 100, 'MESSAGE_ITEMS_SCHEMA');
-    const onlyText = message.item_list.length > 0 && message.item_list.every(item =>
-      object(item) && item.type === 1 && object(item.text_item) && typeof item.text_item.text === 'string');
-    const original = onlyText ? message.item_list.map(item => item.text_item.text).join('\n') : '';
+    const supported = message.item_list.length > 0 && message.item_list.every(item =>
+      object(item) && ((item.type === 1 && object(item.text_item) && typeof item.text_item.text === 'string')
+        || ([2, 4, 5].includes(item.type) && object(item[{ 2: 'image_item', 4: 'file_item', 5: 'video_item' }[item.type]]))));
+    const original = supported ? message.item_list.filter(item => item.type === 1).map(item => item.text_item.text).join('\n') : '';
     requireThat(original.length <= 50000, 'INBOUND_TEXT_TOO_LARGE');
     const quotes = normalizeQuotes(message.item_list);
+    const media = supported ? message.item_list.flatMap((item, index) => [2, 4, 5].includes(item.type)
+      ? [{ index, item: { type: item.type, [{ 2: 'image_item', 4: 'file_item', 5: 'video_item' }[item.type]]:
+        item[{ 2: 'image_item', 4: 'file_item', 5: 'video_item' }[item.type]] } }] : []) : [];
     return { ...base, peer: message.from_user_id, contextToken: message.context_token,
-      kind: onlyText && (original.trim() || quotes.length) ? 'text' : 'unsupported', original,
+      kind: supported && (original.trim() || quotes.length || media.length) ? 'text' : 'unsupported', original,
+      ...(media.length ? { media, mediaFingerprint: createHash('sha256').update(JSON.stringify(media)).digest('hex') } : {}),
       quoteItems: incomingQuoteItems(message.item_list), ...(quotes.length ? { quotes } : {}) };
   });
 }

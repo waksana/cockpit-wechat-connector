@@ -290,7 +290,7 @@ test('confirmed image receipt retains only published provenance; no receipt inve
   assert.deepEqual(context.source.items[0], { type: 'image', publishedPath: '/uploads/existing.png',
     mediaNotFetched: true, contentMissing: true });
   assert.ok(!f.prompts[0].text.includes('NEVER_PERSIST'));
-  assert.match(f.prompts[0].text, /已发布图片路径：\n> \/uploads\/existing\.png/);
+  assert.match(f.prompts[0].text, /已发布媒体路径：\n> \/uploads\/existing\.png/);
 });
 
 test('cross-peer and ambiguous exact ID records are not disclosed or guessed', async t => {

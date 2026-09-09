@@ -17,9 +17,14 @@ are independent implementations.
 - Supplementary public protocol:
   https://github.com/Tencent/openclaw-weixin/blob/7c04adc3e95775efd661ab9fba0626d86d237713/docs/protocol_zh_CN.md
 
-The published package's gitHead was not resolvable in the public Tencent
-repository during research. The tarball hash, not an assumed matching GitHub
-commit, pins the adapted behavior. `channel_version=2.4.8` describes the protocol
+The initial research could not resolve the published package's gitHead.
+Follow-up research verified the relevant npm 2.4.8 source files byte-for-byte
+against Tencent repository revision
+[`70ab695f6a1ca87da4102f857a452e2acb6b37cf`](https://github.com/Tencent/openclaw-weixin/tree/70ab695f6a1ca87da4102f857a452e2acb6b37cf).
+The tarball hash above remains the package-content pin. No protocol documentation
+was present in that 2.4.8 revision; the separately pinned newer documentation is
+corroborating evidence, not a substitute for the actual uploader.
+`channel_version=2.4.8` describes the protocol
 baseline; `bot_agent=WeixinCockpitBridge/0.1.0` identifies this independent client,
 not an official Tencent product. User-authorized real text roundtrips and
 automatic server message-ID receipt classification have been exercised successfully.
@@ -50,3 +55,28 @@ documented in the fixed public protocol and `src/auth/accounts.ts`:
 Our source fetch is restricted to already-published configured-backend PNGs,
 and our CDN validation, bounded reads, durable no-replay fence and error handling
 do not copy the upstream arbitrary-download, response-body logging or retry logic.
+
+`src/media.js` extends the same pinned 2.4.8 protocol with inbound CDN decryption
+(`src/media/media-download.ts`, `src/cdn/pic-decrypt.ts`) and VIDEO/FILE envelopes
+(`src/api/types.ts`, `src/cdn/upload.ts`, `src/messaging/send.ts`).
+Upload media_type IMAGE=1, VIDEO=2, FILE=3 differs from message item types
+IMAGE=2, FILE=4, VIDEO=5. VIDEO.video_size and IMAGE.mid_size are ciphertext
+bytes; FILE.len is plaintext bytes as a string. Upload uses no_need_thumb=true;
+no unverified thumbnail generation, duration or dimension field is invented.
+Incoming file.len/MD5 and video.video_size/video_md5 are checked when supplied.
+ECB/PKCS7 provides no authentication; optional hashes detect corruption, not
+authenticity against an attacker controlling both bytes and metadata.
+Only the primary media reference is fetched; image_item.url and thumbnail-only
+fallbacks are not original-file sources. Incoming image mid_size does not prove
+a particular image variant or recover precompression phone bytes. The upstream
+100 MiB post-decrypt storage limit is a client policy, not a demonstrated Tencent
+server maximum; this bridge retains its explicit 25 MiB file/video and 4 MiB
+image limits.
+
+Unlike the upstream implementation, this bridge streams bounded video/file
+content through private scratch files, does not buffer large bodies/base64,
+does not follow redirects, permits only the fixed CDN ingress/egress paths,
+and never uses extensions alone to identify image/video content. Received
+media requires the existing unique authorized binding. Backend resources are
+resolved with files/get and safe /uploads URLs; no server/local path is used.
+This extension is verified using isolated fake fixtures, not real account sends.

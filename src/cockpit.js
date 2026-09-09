@@ -1,17 +1,20 @@
 import { BridgeError, object, requireThat, text } from './common.js';
 import { createHash } from 'node:crypto';
 import { requestJson } from './http.js';
+import fs from 'node:fs';
 
 export function historyCheckpoint(message) {
   return { id: message?.id ?? null, fingerprint: message ? createHash('sha256')
     .update(JSON.stringify([message.role, message.content, message.subtype, message.toolCalls])).digest('hex') : null };
 }
 
-export function deliveryCheckpoint(message) {
+export function deliveryCheckpoint(message, version = 3) {
+  requireThat(version === 2 || version === 3, 'UNKNOWN_CHECKPOINT_VERSION');
   const attachment = message?.attachment;
-  return { version: 2, id: message?.id ?? null, fingerprint: message ? createHash('sha256')
+  return { version, id: message?.id ?? null, fingerprint: message ? createHash('sha256')
     .update(JSON.stringify([message.role, message.content, message.subtype ?? null,
-      attachment ? [attachment.kind, attachment.name, attachment.url, attachment.size ?? null, attachment.mime ?? null] : null]))
+      attachment ? [attachment.kind, attachment.name, attachment.url, attachment.size ?? null, attachment.mime ?? null] : null,
+      ...(version === 3 ? [message.parts ?? null, message.attachments ?? null] : [])]))
     .digest('hex') : null };
 }
 
@@ -95,7 +98,8 @@ export class CockpitClient {
       if (baseline !== null) {
         const index = tail.findIndex(message => message.id === baseline);
         if (index >= 0) {
-          if (fingerprint) requireThat((version === 2 ? deliveryCheckpoint : historyCheckpoint)(tail[index]).fingerprint
+          if (fingerprint) requireThat((version === 2 || version === 3
+            ? deliveryCheckpoint(tail[index], version) : historyCheckpoint(tail[index])).fingerprint
             === fingerprint, 'CHECKPOINT_CHANGED');
           return tail.slice(index + (includeBaseline ? 0 : 1));
         }
@@ -109,9 +113,21 @@ export class CockpitClient {
     }
     throw new BridgeError('HISTORY_WINDOW_EXCEEDED');
   }
-  async prompt(value, signal) {
+  async uploadFile(file, metadata, size, signal) {
+    const origin = new URL(this.config.cockpit.apiUrl);
+    requireThat(['127.0.0.1', '[::1]', 'localhost'].includes(origin.hostname), 'MEDIA_BACKEND_MUST_BE_LOOPBACK');
+    const stream = fs.createReadStream(file);
+    try {
+      return await requestJson(new URL(`/upload?${new URLSearchParams(metadata)}`, origin), {
+        rawBody: stream, headers: { ...this.headers, 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) },
+        timeoutMs: this.config.limits.requestTimeoutMs, signal, fetchImpl: this.fetchImpl,
+      });
+    } finally { stream.destroy(); }
+  }
+  async prompt(value, signal, attachments) {
     const result = await this.call('prompt', {
       sessionId: this.config.cockpit.sessionId, text: value, mode: 'enqueue',
+      ...(attachments?.length ? { attachments } : {}),
     }, signal);
     requireThat(result.ok === true && (result.queued === undefined || typeof result.queued === 'boolean'), 'COCKPIT_PROMPT_REJECTED');
     return result;
@@ -119,10 +135,10 @@ export class CockpitClient {
 }
 
 export function correlate(job, messages, meta) {
-  const own = messages.filter(message => message.role === 'user' && message.content === job.prompt);
+  const own = messages.filter(message => message.role === 'user' && message.content === (job.promptVisible ?? job.prompt));
   requireThat(own.length <= 1, 'DUPLICATE_PROMPT_MARKER');
   const foreign = messages.some(message => message.role === 'user'
-    && message.content !== job.prompt && message.subtype !== 'ask-reply');
+    && message.content !== (job.promptVisible ?? job.prompt) && message.subtype !== 'ask-reply');
   requireThat(!foreign && meta.queue.every(item => item.text === job.prompt), 'EXTERNAL_INPUT_DETECTED');
   if (!own.length) {
     requireThat(!job.userMessageId, 'PROMPT_MARKER_DISAPPEARED');
@@ -139,7 +155,8 @@ export function correlate(job, messages, meta) {
     !object(tool) || ['pending', 'in_progress', 'running'].includes(tool.status)));
   const lastAnswer = after.findLastIndex(message => message.role === 'user');
   const replies = after.slice(lastAnswer + 1).filter(message => message.role === 'assistant'
-    && !message.subtype && !message.toolCalls?.length && message.content.trim());
+    && !message.subtype && !message.toolCalls?.length
+    && (message.content.trim() || message.attachment || message.attachments?.length || message.parts?.length));
   return {
     userMessageId: own[0].id, failure: Boolean(failure),
     choice: choice ? `${choice}:${meta[choice].requestId}` : null,

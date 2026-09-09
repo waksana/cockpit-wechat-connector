@@ -88,13 +88,15 @@ function localSources(job, store, config) {
         key: `${prior.id}:incoming`,
         ids: [prior.id.slice(prefix.length)],
         source: { direction: 'incoming', ...(prior.userMessageId ? { cockpitMessageId: prior.userMessageId } : {}),
-          items: items.map(item => item.content) },
+          items: items.map((item, index) => ({ ...item.content,
+            ...(prior.retainedMedia?.[index] ? { attachment: prior.retainedMedia[index], mediaNotFetched: false } : {}) })) },
       });
       for (const [index, item] of items.entries()) if (item.itemId) sources.push({
         key: items.length === 1 ? `${prior.id}:incoming` : `${prior.id}:item:${index}`,
         ids: [item.itemId],
         source: { direction: 'incoming', ...(prior.userMessageId ? { cockpitMessageId: prior.userMessageId } : {}),
-          items: [item.content] },
+          items: [{ ...item.content,
+            ...(prior.retainedMedia?.[index] ? { attachment: prior.retainedMedia[index], mediaNotFetched: false } : {}) }] },
       });
     }
     for (const delivery of prior.deliveries ?? []) {
@@ -149,11 +151,18 @@ export function inputPrompt(job, store, config) {
   return quotedInput(job, quoteContext(job, store, config));
 }
 
+export function retainedQuoteAttachments(job, store, config) {
+  if (!job.quotes?.length) return [];
+  return quoteContext(job, store, config).flatMap(context => context.resolution === 'exact-local-id'
+    ? context.source.items.flatMap(item => item.attachment ? [item.attachment] : []) : []);
+}
+
 export function recordDelivery(job, part, receipt) {
   if (!receipt?.messageId) return;
-  const content = part.kind === 'text'
+  const content = part.kind !== 'image' && part.kind !== 'media'
     ? { type: 'text', body: quoteText(part.value) }
-    : { type: 'image', publishedPath: part.uploadPath, mediaNotFetched: true, contentMissing: true };
+    : { type: part.nativeKind ?? 'image', publishedPath: part.uploadPath, mediaNotFetched: true, contentMissing: true,
+      ...(part.attachment ? { attachment: part.attachment } : {}) };
   job.deliveries = [...(job.deliveries ?? []), {
     messageId: receipt.messageId, clientId: part.clientId, content,
   }];

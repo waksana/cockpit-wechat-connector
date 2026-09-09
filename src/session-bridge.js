@@ -5,12 +5,11 @@ import { deliveryCheckpoint, quiescent } from './cockpit.js';
 import { StatusDisplay } from './status-display.js';
 import { replyRunId } from './reply-run.js';
 import { readEventStream, WorkSignal } from './events.js';
-import { inputPrompt } from './quote.js';
 
 const visible = message => message.role === 'assistant' && !message.subtype
-  && (message.content.trim() || message.attachment);
+  && (message.content.trim() || message.attachment || message.attachments?.length || message.parts?.length);
 const anchor = message => !message.subtype && ['user', 'assistant'].includes(message.role)
-  && (message.content.trim() || message.attachment);
+  && (message.content.trim() || message.attachment || message.attachments?.length || message.parts?.length);
 
 // Native execution queue and a single authorized user's view of one shared conversation.
 // Inbox acceptance and output delivery are independent: no per-prompt final/run ID is invented.
@@ -50,9 +49,9 @@ export class SessionBridge extends Bridge {
     } finally { clearTimeout(trailing); }
   }
   needsEvidence(job) { return job.kind === 'session-output' || super.needsEvidence(job); }
-  async observeStatus(signal) {
+  async observeStatus(signal, stopSignal) {
     if (!this.config.statusDisplay?.typing && !this.config.statusDisplay?.tools) return;
-    await new StatusDisplay(this.config, this.store, this.weixin, this.cockpit, this.log).run(signal);
+    await new StatusDisplay(this.config, this.store, this.weixin, this.cockpit, this.log).run(signal, stopSignal);
   }
 
   async evidence(job, signal) {
@@ -68,29 +67,32 @@ export class SessionBridge extends Bridge {
 
   async readWindow(checkpoint, signal) {
     requireThat(checkpoint, 'HISTORY_CHECKPOINT_REQUIRED');
-    requireThat(checkpoint.version === undefined || checkpoint.version === 2, 'UNKNOWN_CHECKPOINT_VERSION');
+    requireThat(checkpoint.version === undefined || [2, 3].includes(checkpoint.version), 'UNKNOWN_CHECKPOINT_VERSION');
     const messages = await this.cockpit.since(checkpoint.id, signal, checkpoint.fingerprint,
       { version: checkpoint.version, includeBaseline: true });
     const baseline = checkpoint.id === null ? undefined : messages.shift();
-    return { checkpoint: checkpoint.version === 2 ? checkpoint : {
+    return { checkpoint: checkpoint.version === 2 || checkpoint.version === 3 ? checkpoint : {
       ...deliveryCheckpoint(baseline), ...(baseline?.role === 'user' ? { userMessageId: baseline.id } : {}),
     }, messages };
   }
 
   checkOutput(job, message, code) {
     requireThat(message && visible(message) && message.id === job.outputMessageId, code);
-    const fingerprint = deliveryCheckpoint(message).fingerprint;
     if (job.outputVersion === undefined) {
       // Old records froze only the text. Do not rebuild their outbox, replay
       // accepted pieces, or silently backfill an attachment during migration.
       requireThat(job.original === message.content && !message.attachment, code);
-      job.outputVersion = 2; job.outputFingerprint = fingerprint;
+      job.outputVersion = 2; job.outputFingerprint = deliveryCheckpoint(message, 2).fingerprint;
       this.store.save(job);
     }
-    requireThat(job.outputVersion === 2 && job.outputFingerprint === fingerprint, code);
+    // Replay may add rich fields to old native markers. A v2 record still owns
+    // only its original body/legacy attachment: never backfill or resend media.
+    requireThat([2, 3].includes(job.outputVersion)
+      && job.outputFingerprint === deliveryCheckpoint(message, job.outputVersion).fingerprint, code);
   }
 
   async step(signal) {
+    if (this.draining) return;
     this.deliveryMore = false;
     this.ingressPaused = false;
     const jobs = this.store.jobs();
@@ -103,10 +105,11 @@ export class SessionBridge extends Bridge {
         const meta = await this.cockpit.meta(signal);
         this.ingressPaused = Boolean(meta.closing || meta.cancelling || meta.loading || meta.compacting);
         if (!meta.closing && !meta.cancelling && !meta.loading && !meta.compacting) {
-          queued.prompt = inputPrompt(queued, this.store, this.config);
+          if (!await this.prepareInput(queued, signal)) return;
+          if (this.draining) return;
           queued.status = 'prompting'; queued.startedAt = Date.now();
           this.store.save(queued);
-          try { await this.cockpit.prompt(queued.prompt, signal); }
+          try { await this.cockpit.prompt(queued.prompt, signal, queued.attachments); }
           catch (error) {
             queued.lastError = errorCode(error);
             this.block(queued, 'PROMPT_OUTCOME_UNKNOWN');
@@ -116,9 +119,11 @@ export class SessionBridge extends Bridge {
           this.log(`PROMPT_ACCEPTED ${queued.marker}`);
         }
       }
+      if (this.draining) return;
     }
     // One ingress and one egress step per tick: continuous native enqueue cannot
     // starve an already complete reply, and slow multi-part output cannot stop ingress.
+    if (this.draining) return;
     const context = jobs.findLast(job => job.kind === 'text' && job.peer === this.config.weixin.allowedPeer);
     if (!context) {
       const notice = this.store.jobs().find(job => job.status === 'replying');
@@ -126,6 +131,7 @@ export class SessionBridge extends Bridge {
       return;
     }
     const meta = await this.cockpit.meta(signal);
+    if (this.draining) return;
     if (meta.status === 'error' || meta.error) {
       const id = `session-error:${createHash('sha256')
         .update(JSON.stringify([meta.error, meta.lastActivity])).digest('hex')}`;
@@ -144,7 +150,7 @@ export class SessionBridge extends Bridge {
     await this.cockpit.meta(signal);
     this.store.transaction(() => {
       for (const job of this.store.jobs().filter(item => item.status === 'accepted' && item.kind === 'text')) {
-        const own = messages.filter(message => message.role === 'user' && message.content === job.prompt);
+        const own = messages.filter(message => message.role === 'user' && message.content === (job.promptVisible ?? job.prompt));
         requireThat(own.length <= 1, 'DUPLICATE_PROMPT_MARKER');
         if (own.length === 1) {
           // Receipt of the input in native history, not completion of the model's work.
@@ -187,9 +193,9 @@ export class SessionBridge extends Bridge {
       id, marker: `view-${createHash('sha256').update(id).digest('hex').slice(0, 12)}`,
       kind: message ? 'session-output' : 'session-notice', peer: context.peer, contextToken: context.contextToken,
       original: content, status: 'replying', receivedAt: Date.now(),
-      outboxPurpose: message ? 'final' : 'notice', outbox: createOutbox(content, this.config, message?.attachment),
+      outboxPurpose: message ? 'final' : 'notice', outbox: createOutbox(content, this.config, message?.attachment, message),
       ...(runId ? { runId } : {}),
-      ...(message ? { outputVersion: 2, outputMessageId: message.id, outputFingerprint: deliveryCheckpoint(message).fingerprint,
+      ...(message ? { outputVersion: 3, outputMessageId: message.id, outputFingerprint: deliveryCheckpoint(message).fingerprint,
         outputBaseline: checkpoint } : {}),
     };
     this.store.ingest([job], null, this.config.limits.maxQueued + 1);

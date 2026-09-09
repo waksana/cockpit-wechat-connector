@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { BridgeError, object, requireThat, text } from './common.js';
 
@@ -83,7 +83,8 @@ export class Store {
       const active = this.jobs().filter(job => !['done', 'rejected', 'abandoned'].includes(job.status)).length;
       const unique = new Map();
       const payload = job => JSON.stringify([job.peer, job.kind, job.original, job.status === 'rejected' ? job.reason : null,
-        job.quotes ?? null]);
+        job.quotes ?? null, job.mediaFingerprint
+          ?? (job.media ? createHash('sha256').update(JSON.stringify(job.media)).digest('hex') : null)]);
       for (const job of jobs) {
         const previous = unique.get(job.id) ?? this.job(job.id);
         if (previous) {
@@ -136,7 +137,7 @@ export class Store {
 }
 
 export class RunLock {
-  constructor(dir) {
+  constructor(dir, { drain = false } = {}) {
     privateDirectory(dir);
     this.file = path.join(dir, 'run.lock');
     this.stopFile = path.join(dir, 'stop.json');
@@ -147,7 +148,10 @@ export class RunLock {
       if (error.code === 'EEXIST') throw new BridgeError('LOCKED', 'Already running or stale lock; inspect status/unlock.');
       throw error;
     }
-    try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, nonce: this.nonce })); fs.fsyncSync(fd); }
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, nonce: this.nonce, ...(drain ? { drainProtocol: 1 } : {}) }));
+      fs.fsyncSync(fd);
+    }
     finally { fs.closeSync(fd); }
   }
   stopRequested() { return readPrivate(this.stopFile)?.nonce === this.nonce; }
@@ -155,9 +159,10 @@ export class RunLock {
     if (readPrivate(this.file)?.nonce === this.nonce) fs.unlinkSync(this.file);
     if (readPrivate(this.stopFile)?.nonce === this.nonce) fs.unlinkSync(this.stopFile);
   }
-  static requestStop(dir) {
+  static requestStop(dir, { requireDrain = false } = {}) {
     const lock = readPrivate(path.join(dir, 'run.lock'));
     requireThat(lock && text(lock.nonce), 'NOT_RUNNING');
+    requireThat(!requireDrain || lock.drainProtocol === 1, 'RUNNER_DRAIN_UNAVAILABLE');
     writePrivate(path.join(dir, 'stop.json'), { nonce: lock.nonce });
   }
   static unlock(dir) {

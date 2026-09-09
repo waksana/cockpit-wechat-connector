@@ -55,7 +55,7 @@ test('continuous incoming requests and ongoing tool updates cannot starve comple
   assert.equal(f.sent[0].msg.item_list[0].text_item.text, 'Visible commentary');
   assert.ok(!JSON.stringify(f.sent).includes('private'));
   assert.equal(f.store.get('historyCheckpoint').id, 'A');
-  assert.equal(f.store.get('historyCheckpoint').version, 2);
+  assert.equal(f.store.get('historyCheckpoint').version, 3);
   assert.equal(f.state.status, 'running');
 });
 
@@ -109,7 +109,9 @@ test('existing outbox sends while busy but checks attachment identity and never 
     attachment: { kind: 'file', name: 'Report', url: '/uploads/report.pdf', size: 8 }, timestamp: 2 };
   f.state.messages.push(message);
   await f.bridge.step();
-  assert.match(f.sent[0].msg.item_list[0].text_item.text, /https:\/\/cockpit.example.test\/uploads\/report.pdf/);
+  await f.bridge.step();
+  assert.equal(f.sent[0].msg.item_list[0].type, 4);
+  assert.equal(f.sent[0].msg.item_list[0].file_item.file_name, 'report.pdf');
   message.attachment.url = '/uploads/different.pdf';
   await assert.rejects(f.bridge.step(), { code: 'FINAL_EVIDENCE_CHANGED' });
   assert.equal(f.sent.length, 1);
@@ -276,11 +278,11 @@ for (const kind of ['ask', 'planRequest', 'elicitation', 'error']) {
     f.state.status = kind === 'error' ? 'error' : 'running';
     if (kind === 'error') f.state.error = 'Do not forward details';
     else f.state[kind] = { requestId: `later-${kind}` };
-    f.state.batch = [incoming({ message_id: 43, item_list: [{ type: 2, image_item: {} }] })];
+    f.state.batch = [incoming({ message_id: 43, item_list: [{ type: 3, voice_item: {} }] })];
     await f.bridge.receive(); await f.settle();
     assert.equal(f.sent.length, 3);
     assert.equal(f.sent[0].msg.item_list[0].text_item.text, 'Pending answer');
-    assert.match(f.sent[1].msg.item_list[0].text_item.text, /只支持私信纯文本/);
+    assert.match(f.sent[1].msg.item_list[0].text_item.text, /不支持的项目/);
     assert.match(f.sent[2].msg.item_list[0].text_item.text, /https:\/\/cockpit.example.test/);
     assert.equal(f.store.jobs().find(job => job.kind === 'session-output').status, 'done');
     f.state.status = 'idle'; f.state.error = null;
