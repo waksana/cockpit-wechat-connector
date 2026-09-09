@@ -34,7 +34,8 @@ export class CockpitClient {
   }
   async capabilities(signal) {
     for (const [name, fields] of [['prompt', ['sessionId', 'text', 'mode']],
-      ['session/get', ['sessionId']], ['session/history', ['sessionId', 'beforeMsgId', 'limit', 'details']]]) {
+      ['session/get', ['sessionId']], ['session/history', ['sessionId', 'beforeMsgId', 'limit', 'details']],
+      ...(this.config.nativeInterruptFollowup ? [['session/interrupt', ['sessionId']]] : [])]) {
       const detail = await requestJson(new URL(`/capabilities?name=${encodeURIComponent(name)}`, this.config.cockpit.apiUrl),
         { method: 'GET', headers: this.headers, signal, fetchImpl: this.fetchImpl, timeoutMs: this.config.limits.requestTimeoutMs });
       requireThat(detail.name === name && object(detail.inputSchema?.properties)
@@ -114,6 +115,11 @@ export class CockpitClient {
       sessionId: this.config.cockpit.sessionId, text: value, mode: 'enqueue',
     }, signal);
     requireThat(result.ok === true && (result.queued === undefined || typeof result.queued === 'boolean'), 'COCKPIT_PROMPT_REJECTED');
+    return result;
+  }
+  async interrupt(signal) {
+    const result = await this.call('session/interrupt', { sessionId: this.config.cockpit.sessionId }, signal);
+    requireThat(result.ok === true && typeof result.interrupted === 'boolean', 'COCKPIT_INTERRUPT_SCHEMA');
     return result;
   }
 }

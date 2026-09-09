@@ -105,6 +105,16 @@ export class Store {
     });
   }
   recover() {
+    const round = this.get('nativeFollowup');
+    if (round && round.phase !== 'blocked') {
+      this.transaction(() => {
+        round.reason = round.phase === 'requesting' ? 'INTERRUPT_OUTCOME_UNKNOWN' : 'INTERRUPT_RECOVERY_REQUIRED';
+        round.phase = 'blocked'; this.set('nativeFollowup', round);
+        const job = this.job(round.leaderId);
+        requireThat(job, 'INTERRUPT_INBOX_MISSING');
+        job.status = 'blocked'; job.reason = round.reason; this.save(job);
+      });
+    }
     for (const job of this.jobs()) {
       if (job.status === 'prompting') {
         job.status = 'blocked'; job.reason = 'PROMPT_OUTCOME_UNKNOWN'; this.save(job);
@@ -120,6 +130,7 @@ export class Store {
     return {
       cursorSaved: Boolean(this.get('cursor')),
       bindingSaved: Boolean(this.get('binding')),
+      nativeFollowup: this.get('nativeFollowup'),
       statusDisplay: display ? {
         typingMayBeActive: Boolean(display.typingMayBeActive),
         toolProgressAccepted: phases.filter(phase => phase.status === 'accepted').length,

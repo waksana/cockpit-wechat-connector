@@ -49,6 +49,7 @@ npm test
 | 配置 | 语义 |
 | --- | --- |
 | `deliveryMode` | `session`：原生排队 + 共享会话回复镜像；`correlated`：旧版独占单请求模式。旧配置缺省值仍为 `correlated`，新模板使用 `session` |
+| `nativeInterruptFollowup` | 默认 `false`，仅 `session` 可显式开启。新的绑定微信文本先中断旧主 turn，确认空闲后按序合并交接期间收到的新文本；不清原生队列、不预测用户何时说完 |
 | `statusDisplay.typing` / `statusDisplay.tools` | `session` 模式默认开启 typing；工具展示默认关闭，原生 UX 未确认，不自动降级刷聊天消息 |
 | `statusDisplay.toolFormat` | `native` 为实验性结构化事件路径；`text` 只用于显式接受普通聊天气泡的兼容展示，不是原生工具 UX |
 | `diagnostics.weixinHttp` | 默认关闭；明确授权后记录微信 API 请求/响应业务原文，滚动保留 24 小时，最多 100 MiB；见下方隐私边界 |
@@ -125,7 +126,8 @@ journalctl --user -u weixin-cockpit-bridge -n 30 --no-pager
 ```
 
 日常直接给已绑定的微信机器人发私信文本。需要 ask/plan 等选择时，打开回复里的 Cockpit 链接处理。
-可以同时在 Web 使用同一个会话；微信消息立即提交原生队列，不因阿来正在工作而扣在本地等待。
+可以同时在 Web 使用同一个会话；默认微信消息立即提交原生队列，不因阿来正在工作而扣在本地等待。
+显式开启 `nativeInterruptFollowup` 时改为下述“先中断、后提交”试用。
 入站支持私信文本及其微信引用上下文，出站支持文本和已发布 PNG/JPEG 原生图片；群、入站图片/文件/语音未接入。
 服务日志只含本地关联编号、阶段及脱敏错误码；不记录聊天正文或 token。
 
@@ -180,6 +182,55 @@ token 等退出码 2 **不自动重启**，需按下文核对或重新登录。�
 不是隐藏指令，也不要求模型承诺归属。SQLite 的 inbox 是投递记录，不再另建一个等待模型完成的
 执行队列：连续微信输入可以直接进入 Cockpit 原生 Q。目标 unloaded 时由原生 prompt 自动恢复，
 不做 keepalive、复制 session 数据库或自动重放被 Web Stop 清掉的队列。
+
+### 新微信消息打断续答试用
+
+`nativeInterruptFollowup: true` 只改变该配置唯一绑定用户的**新入站文本（含引用）**。
+其它 profile 默认仍 enqueue；Web 输入、owner 回执、SSE/系统通知、重复 poll、重启前的
+inbox 和待归档 poll 批次不会被当成新的打断触发。此开关不改变人格、记忆、模型或工具权限。
+
+微信消息先和游标一起可靠保存；已有主 turn 时调用 `session/interrupt`，保留原生队列。
+等该请求得到确定回应后，再读取状态；若旧队列继续启动主 turn，继续中断，直到确认空闲。
+**所有本轮 interrupt 都必须结束后才提交新 prompt**，不会先把 B 入队再用迟到的 interrupt
+误杀 B。中断及收尾期间已经收到的连续文本，用各自原有元数据/中文引用段按顺序合为一个
+prompt；不重投 A 或整个前文。没有定时 debounce、沉默阈值或语义分类器；空闲时立即交接。
+交接之后才到达的 C 属于下一轮，可以再次中断 B。新文本绝不只保留最后一句。
+
+这是对当前共享会话主 turn 的中断，不是事务回滚：工具已产生的文件更改、派单或外部请求
+继续保留；原生操作/MCP 调用仍在处理时先等待其收尾。执行 owner 的其它 session、后台
+任务、原生队列都不取消、不删除；后台工作可能延迟空闲和新输入提交。旧队列中的 Web 输入、
+owner 结果可能已读入原生上下文，其未完成讨论回复会被本轮打断，随后新回复可利用这些
+上下文；不保证每条旧排队输入先获得独立回复。持续外部输入可能延迟交接，超过既有
+`resultTimeoutMs` 明确停止核对，不无限打断。状态读取与 Web 输入不是原子事务：
+Web 恰好在空闲确认后先启动时，本次微信仍安全 enqueue，可能等这轮 Web 回复，而不会
+再追打已提交的新微信 prompt。
+
+被打断的 ask/plan/elicitation 不会被连接器当作批准或代选答案；原生清理旧 turn 的等待
+请求，模型可以针对新输入重新询问。plan 模式仍保持 plan。没有新微信时原有 Web 选择通知
+及行为不变。`interrupted:false` 只表示当时没有可中断主 turn，不代表全 session 空闲。
+
+出站仍只依据持久历史里的完整 `assistant.message`：中断的 start/delta 半截不发送。
+已经完整的正文（包括尚在 outbox 等待发送的 owner 回执/讨论答复）照常按顺序交付，
+不猜它是否“过时”、不撤回已受理分片。它们可以与补充输入交错；没有新输入时也不会因为
+session busy 而阻塞完整输出。此试用不承诺同一主题只回复一次。
+
+每次 interrupt 先保存 `requesting`，收到确定 ACK 后保存 `draining`；超时、断连或拒绝都
+停止为 `INTERRUPT_OUTCOME_UNKNOWN`，不自动重试。连接器重启若发现未完成交接，也停止为
+`INTERRUPT_RECOVERY_REQUIRED`（请求中崩溃仍是 unknown），不拿历史消息继续打断现在的回复。
+合并 prompt 的入站记录共享同一 `submissionId`；一次 `resolve ... observe` 会观察整个
+已受理/unknown 组，不把各条原文重新提交。
+
+恢复前先停连接器，在目标 Web/API 核对原生操作已结束、队列/历史及各条输入的实际去向。
+对于**还没提交 prompt** 的中断阻塞，可显式：
+
+```sh
+node src/cli.js resolve JOB_ID enqueue --confirm --config profiles/assistant/config.json
+```
+
+这只把该轮保存的输入恢复为普通 enqueue，**不重试 interrupt**；不能用来重发已经
+提交或结果未知的 prompt。仍不确定时不要解除阻塞或反复重启。
+回退试用：安全停止连接器，把本 profile 的 `nativeInterruptFollowup` 改为 `false`，再启动。
+若有上述未完成交接，先核对并按 `enqueue` 恢复；不删 DB、不换绑定、不清队列。
 
 ### 微信引用上下文
 

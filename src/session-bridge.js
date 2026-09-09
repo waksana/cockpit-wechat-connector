@@ -6,6 +6,7 @@ import { StatusDisplay } from './status-display.js';
 import { replyRunId } from './reply-run.js';
 import { readEventStream, WorkSignal } from './events.js';
 import { inputPrompt } from './quote.js';
+import { NativeFollowup, submitInputs } from './followup.js';
 
 const visible = message => message.role === 'assistant' && !message.subtype
   && (message.content.trim() || message.attachment);
@@ -15,9 +16,16 @@ const anchor = message => !message.subtype && ['user', 'assistant'].includes(mes
 // Native execution queue and a single authorized user's view of one shared conversation.
 // Inbox acceptance and output delivery are independent: no per-prompt final/run ID is invented.
 export class SessionBridge extends Bridge {
+  followup = new NativeFollowup(this);
+  prepareIngress(jobs, freshPoll) { this.followup.tag(jobs, freshPoll); }
   work = new WorkSignal();
   wakeWork() { this.work.notify(); }
   async waitForWork(signal) {
+    if (this.store.get('nativeFollowup')) {
+      await this.work.wait(this.config.limits.statusIntervalMs, signal);
+      this.work.consume();
+      return;
+    }
     const ready = this.deliveryMore || this.store.jobs().some(job => job.status === 'replying'
       || (job.status === 'queued' && !this.ingressPaused));
     if (ready) await sleep(100, signal);
@@ -102,18 +110,9 @@ export class SessionBridge extends Bridge {
       else {
         const meta = await this.cockpit.meta(signal);
         this.ingressPaused = Boolean(meta.closing || meta.cancelling || meta.loading || meta.compacting);
-        if (!meta.closing && !meta.cancelling && !meta.loading && !meta.compacting) {
-          queued.prompt = inputPrompt(queued, this.store, this.config);
-          queued.status = 'prompting'; queued.startedAt = Date.now();
-          this.store.save(queued);
-          try { await this.cockpit.prompt(queued.prompt, signal); }
-          catch (error) {
-            queued.lastError = errorCode(error);
-            this.block(queued, 'PROMPT_OUTCOME_UNKNOWN');
-          }
-          queued.status = 'accepted';
-          this.store.save(queued);
-          this.log(`PROMPT_ACCEPTED ${queued.marker}`);
+        const following = await this.followup.step(queued, meta, signal);
+        if (!following && !this.ingressPaused) {
+          await submitInputs(this, [queued], inputPrompt(queued, this.store, this.config), signal);
         }
       }
     }
